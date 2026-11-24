@@ -2,6 +2,8 @@ import re
 from typing import List, Dict, Any, Set
 from collections import defaultdict
 
+from app.services.path_classifier import is_secondary
+
 # Comprehensive concept mappings - bidirectional relationships
 CONCEPTS = {
     # Authentication & Security
@@ -331,7 +333,6 @@ def _key(item: Dict[str, Any]):
 
 
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z_$][\w$.]*$")
-_SECONDARY_PATH_RE = re.compile(r"(^|/)(tests?|__tests__|__mocks__|spec|specs|examples?|samples?|demos?|docs|fixtures?|benchmarks?)(/|$)|(^|/)test_|_test\.|\.test\.|\.spec\.")
 _SECONDARY_QUERY_RE = re.compile(r"\b(tests?|spec|specs|mock|fixtures?|examples?|samples?|demo)\b", re.I)
 # Setup / configuration / deployment questions: docs and config chunks are what answers them.
 _DOCS_QUERY_RE = re.compile(
@@ -399,8 +400,8 @@ def hybrid_search(query: str, files: Dict[str, Dict], vector_index=None,
             # Docs/config answer setup questions; for code questions, code comes first.
             if penalize_docs:
                 entry["_rrf"] *= DOCS_PENALTY
-        elif penalize_secondary and _SECONDARY_PATH_RE.search(entry["file_path"].lower()):
-            # Tests / examples are useful, but rarely what an explorer is looking for first.
+        elif penalize_secondary and is_secondary(entry["file_path"]):
+            # Tests / examples / generated files are useful, but rarely what an explorer is looking for first.
             entry["_rrf"] *= 0.75
 
     results = sorted(fused.values(), key=lambda x: (x["_rrf"], x.get("similarity") or 0), reverse=True)[:limit]
