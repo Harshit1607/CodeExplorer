@@ -15,7 +15,8 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 from app.services.code_chunker import CodeChunk
-from app.services.semantic_search import _DOCS_QUERY_RE, _SECONDARY_PATH_RE, _SECONDARY_QUERY_RE
+from app.services.path_classifier import is_secondary as is_secondary_path
+from app.services.semantic_search import _DOCS_QUERY_RE, _SECONDARY_QUERY_RE
 
 MIN_SIMILARITY = 0.45
 MAX_CHUNKS_PER_FILE = 4
@@ -97,8 +98,8 @@ def _mentioned_files(text: str, files: List[str]) -> List[str]:
 
 
 def is_secondary(chunk: CodeChunk) -> bool:
-    """Test/example code. Docs/config chunks have their own cap and are never 'secondary'."""
-    return chunk.tag == "code" and bool(_SECONDARY_PATH_RE.search(chunk.file.lower()))
+    """Test/example/generated code. Docs/config chunks have their own cap and are never 'secondary'."""
+    return chunk.tag == "code" and is_secondary_path(chunk.file)
 
 
 def _overlaps(a: CodeChunk, b: CodeChunk) -> bool:
@@ -192,10 +193,10 @@ class RepoRetriever:
         if not self.call_graph or not (want_callers or want_callees):
             return []
 
-        by_id: Dict[str, CodeChunk] = {}
-        for c in chunks:
-            if c.symbol and c.kind in ("function", "method"):
-                by_id.setdefault(f"{c.file}::{_short(c.symbol)}", c)
+        funcs = [c for c in chunks if c.symbol and c.kind in ("function", "method")]
+        by_id: Dict[str, CodeChunk] = {f"{c.file}::{c.symbol}": c for c in reversed(funcs)}
+        for c in funcs:
+            by_id.setdefault(f"{c.file}::{_short(c.symbol)}", c)  # regex-parsed languages
 
         seeds = []
         for cand in cands:
@@ -209,7 +210,7 @@ class RepoRetriever:
 
         extra: List[Candidate] = []
         for seed in seeds:
-            node = self.call_graph.get(f"{seed.file}::{_short(seed.symbol)}") or {}
+            node = self._node(seed) or {}
             ids = (node.get("called_by", []) if want_callers else []) + (node.get("calls", []) if want_callees else [])
             added = 0
             for nid in ids:
@@ -272,10 +273,18 @@ class RepoRetriever:
                 break
         return selected
 
+    def _node(self, chunk: CodeChunk) -> Optional[Dict]:
+        """The call-graph node of a function chunk. Nodes are keyed `file::Class.method` (the chunk's
+        own symbol) for parsed languages and `file::name` for regex-parsed ones."""
+        if not chunk.symbol:
+            return None
+        return self.call_graph.get(f"{chunk.file}::{chunk.symbol}") \
+            or self.call_graph.get(f"{chunk.file}::{_short(chunk.symbol)}")
+
     def _call_info(self, chunk: CodeChunk) -> str:
         if chunk.kind not in ("function", "method") or not chunk.symbol:
             return ""
-        node = self.call_graph.get(f"{chunk.file}::{_short(chunk.symbol)}")
+        node = self._node(chunk)
         if not node:
             return ""
 
