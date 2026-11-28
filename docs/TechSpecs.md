@@ -186,7 +186,7 @@ For these, `source_parser.py` extracts with real parsers rather than regexes:
 - Unresolved imports are listed as external. The graph also detects circular dependencies and builds a reverse dependency map.
 
 ### Call Graph Analysis
-- Node ids are `file::Class.method` (`file::function` for top-level functions, `file::outer.inner` for nested ones), so same-named methods of different classes stay separate nodes. Each node carries a `category` (primary / test / example / docs / generated); the UI hides non-primary nodes by default.
+- Node ids are `file::Class.method` (`file::function` for top-level functions, `file::outer.inner` for nested ones), so same-named methods of different classes stay separate nodes. Each node carries a `category` (primary / test / example / docs / generated); the UI hides test, example and docs nodes by default (generated clients stay visible so frontend-to-backend chains show).
 - Calls only resolve to functions in the same language family (Python, JS/TS, JVM, Rust, C/C++, ...).
 - Edges come from parsed call sites, resolved in this order:
   1. a method of the caller's own class for `self`/`this`
