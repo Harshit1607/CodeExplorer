@@ -1518,8 +1518,9 @@ class CodeAnalyzer:
                        for mm in self._METHOD_LITERAL_RE.finditer(window)]
             methods += [(m.start() - mm.start(), mm.group(1))
                         for mm in self._VERB_CALL_RE.finditer(body, window_start, m.start())]
-            method = min(methods)[1] if methods else 'get'
-            entry = {'path': m.group(2), 'method': method.lower()}
+            if not methods:
+                continue
+            entry = {'path': m.group(2), 'method': min(methods)[1].lower()}
             if entry not in found:
                 found.append(entry)
         return found
@@ -1924,7 +1925,7 @@ class CodeAnalyzer:
                     "called_by": [],
                     "language": "API",
                     "type": "api-call",
-                    "category": path_classifier.classify_path(api.get('file', '')),
+                    "category": path_classifier.PRIMARY,
                 }
             
             # Connect caller to api-call
@@ -1977,7 +1978,7 @@ class CodeAnalyzer:
                             "called_by": [],
                             "language": "Backend",
                             "type": "route",
-                            "category": path_classifier.classify_path(matched_route['file']),
+                            "category": path_classifier.PRIMARY,
                         }
                     if virtual_route_id not in call_graph[prev_id]['calls']:
                         call_graph[prev_id]['calls'].append(virtual_route_id)

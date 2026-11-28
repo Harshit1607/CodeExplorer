@@ -291,6 +291,32 @@ def test_generated_api_client_links_to_backend_routes(tmp_path):
     assert by_id["calls"] == ["backend/app/api/routes/users.py::read_user_by_id"]   # not users/me
     assert cg["api-call::POST::/api/v1/users/"]["calls"] == ["backend/app/api/routes/users.py::create_user"]
     assert cg["backend/app/api/routes/users.py::read_user_by_id"]["type"] == "route"
+    assert by_id["category"] == "primary"   # the SDK file is generated; the API link stays in the default view
+
+
+def test_navigation_url_literals_are_not_api_calls(tmp_path):
+    r = analyze(make_project(tmp_path, {
+        "backend/pyproject.toml": '[project]\nname = "app"\ndependencies = ["fastapi"]\n',
+        "backend/app/api/routes/settings.py": """
+            from fastapi import APIRouter
+
+            router = APIRouter()
+
+            @router.get("/settings")
+            def read_settings():
+                return {}
+        """,
+        "frontend/package.json": '{"name": "web", "dependencies": {"react": "18"}}',
+        "frontend/src/components/Sidebar.tsx": """
+            export function Sidebar() {
+              const items = [{ title: 'Settings', url: '/settings', icon: Cog }];
+              return items.map(i => i.title);
+            }
+        """,
+    }))
+    cg = r["call_graph"]
+    assert not any(k.startswith("api-call::") for k in cg)
+    assert cg["backend/app/api/routes/settings.py::read_settings"]["called_by"] == []
 
 
 # ---------------------------------------------------------------------------

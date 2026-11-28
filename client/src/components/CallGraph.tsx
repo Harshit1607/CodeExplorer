@@ -43,6 +43,8 @@ interface GraphLink {
   type: 'calls' | 'http' | 'db';
 }
 
+const HIDDEN_CATEGORIES = new Set(['test', 'example', 'docs']);
+
 export default function CallGraph({ callGraph }: CallGraphProps) {
   const [selectedFunction, setSelectedFunction] = useState<string | null>(null);
   const [expandedFunctions, setExpandedFunctions] = useState<Set<string>>(new Set());
@@ -52,13 +54,13 @@ export default function CallGraph({ callGraph }: CallGraphProps) {
   const [graphDepth, setGraphDepth] = useState(2);
   const [groupByFile, setGroupByFile] = useState(true);
   const [fullStackMode, setFullStackMode] = useState(true);
-  // Tests, examples, docs and generated code are hidden by default: they otherwise dominate
+  // Tests, examples and docs are hidden by default: they otherwise dominate
   // the function list and the callers of the product's own functions.
   const [hideSecondary, setHideSecondary] = useState(true);
   const svgRef = useRef<SVGSVGElement>(null);
 
   const secondaryCount = useMemo(
-    () => Object.values(callGraph || {}).filter(n => n?.category && n.category !== 'primary').length,
+    () => Object.values(callGraph || {}).filter(n => n?.category && HIDDEN_CATEGORIES.has(n.category)).length,
     [callGraph],
   );
   // Only hide when there is primary code left to show
@@ -67,7 +69,7 @@ export default function CallGraph({ callGraph }: CallGraphProps) {
     (funcId: string) => {
       if (!hidingSecondary) return false;
       const category = callGraph[funcId]?.category;
-      return !!category && category !== 'primary';
+      return !!category && HIDDEN_CATEGORIES.has(category);
     },
     [callGraph, hidingSecondary],
   );
@@ -158,7 +160,7 @@ export default function CallGraph({ callGraph }: CallGraphProps) {
   const visibleCalls = useMemo(() => (selectedInfo?.calls || []).filter(id => !isHidden(id)), [selectedInfo, isHidden]);
   const visibleCallers = useMemo(() => (selectedInfo?.called_by || []).filter(id => !isHidden(id)), [selectedInfo, isHidden]);
   const hiddenNote = (all: string[], shown: string[]) =>
-    all.length > shown.length ? ` +${all.length - shown.length} in tests/examples` : '';
+    all.length > shown.length ? ` +${all.length - shown.length} in tests/examples/docs` : '';
 
   // Helper functions
   const getFileName = (path: string) => path.split('/').pop() || path;
@@ -777,7 +779,7 @@ export default function CallGraph({ callGraph }: CallGraphProps) {
               {secondaryCount > 0 && (
                 <label
                   className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400"
-                  title="Functions in tests, examples, docs and generated files"
+                  title="Functions in tests, examples and docs"
                 >
                   <input
                     type="checkbox"
@@ -785,7 +787,7 @@ export default function CallGraph({ callGraph }: CallGraphProps) {
                     onChange={(e) => setHideSecondary(e.target.checked)}
                     className="rounded"
                   />
-                  Hide tests &amp; examples
+                  Hide tests, examples &amp; docs
                 </label>
               )}
               {selectedFunction && (
