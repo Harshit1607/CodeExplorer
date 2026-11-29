@@ -12,6 +12,13 @@ Stages (progress is monotonic):
   100    Done           analysis_complete
 
 Non-fatal problems are sent as `warning` events; only a fatal failure sends `error`.
+
+Before cloning, the repository's current commit is looked up (`git ls-remote`). When that
+`owner/repo@sha` is in the analysis cache, the stored events are replayed and the search index
+is rebuilt from cached embeddings: no clone, no parsing, no embedding.
+
+The call graph is not streamed (tens of MB on big repos): `call_graph` carries a summary and
+the client queries /api/callgraph/... for the parts it shows.
 """
 import asyncio
 import json
@@ -22,6 +29,7 @@ import subprocess
 import threading
 import time
 import uuid
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -32,13 +40,36 @@ from git import Repo, RemoteProgress
 
 from app.core import config
 from app.services.ai_analyzer import AIAnalyzer
+from app.services.analysis_cache import analysis_key, get_cache
+from app.services.call_graph_query import CallGraphQuery
 from app.services.code_analyzer import CodeAnalyzer
 from app.services.code_chunker import CodeChunk, CodeChunker
 from app.services.doc_files import collect_doc_chunks
 from app.services.fs_utils import remove_tree
 from app.services.llm import groq_api_key
+from app.services.path_filters import non_primary_reason
 from app.services.report_grounding import build_report_grounding
 from app.services.vector_index import VectorIndex
+
+# Progress events where only the latest one matters: a reconnect replays just that one.
+_COALESCED_EVENTS = {"clone_progress", "search_index_progress"}
+# Events that describe this run rather than the repository: never stored in the cache.
+_RUN_ONLY_EVENTS = {"clone_progress", "search_index_progress", "search_index_ready",
+                    "analysis_complete", "error"}
+_RUN_ONLY_WARNING_STAGES = {"Cloning", "Indexing"}
+CACHE_FORMAT = 1
+
+
+class _LiveAnalysis:
+    """A finished analysis of one commit, shared read-only by every session showing it."""
+
+    def __init__(self, payload: Dict[str, Any], index: VectorIndex):
+        self.payload = payload
+        self.index = index
+
+
+# analysis key -> live analysis; an entry disappears with the last session holding it.
+_live_analyses: "weakref.WeakValueDictionary[str, _LiveAnalysis]" = weakref.WeakValueDictionary()
 
 HEARTBEAT = ": heartbeat\n\n"
 
@@ -147,6 +178,9 @@ class StreamingPipeline:
                                            thread_name_prefix=f"pipeline-{self.repo_id[:8]}")
 
         self.history: List[str] = []
+        self._coalesced_at: Dict[str, int] = {}   # event -> its slot in history
+        # Repository-level events, kept (by reference) for the analysis cache.
+        self._replayable: List[Tuple[str, str, int, Any]] = []
         self.clients: Set[asyncio.Queue] = set()
         self.progress = 0
         self.is_done = False
@@ -157,6 +191,11 @@ class StreamingPipeline:
         # Every chunk (code + docs/config), kept until the AI report has picked its excerpts.
         self.chunks: List[CodeChunk] = []
         self._chunks_ready = asyncio.Event()
+        self.commit_sha: Optional[str] = None
+        self.from_cache = False
+        self._cache_chunks: List[CodeChunk] = []   # what the analysis cache stores for replay
+        self._cg_query: Optional[CallGraphQuery] = None
+        self._live: Optional[_LiveAnalysis] = None
         self.started_at = time.time()
         self.last_access = time.time()
         self.loop: Optional[asyncio.AbstractEventLoop] = None
@@ -229,8 +268,16 @@ class StreamingPipeline:
         """Must be called on the event loop thread."""
         if progress is not None:
             self.progress = max(self.progress, min(progress, 100))
-        msg = format_sse(event, stage, self.progress, data if data is not None else {})
-        self.history.append(msg)
+        data = data if data is not None else {}
+        msg = format_sse(event, stage, self.progress, data)
+        if event in _COALESCED_EVENTS and event in self._coalesced_at:
+            self.history[self._coalesced_at[event]] = msg
+        else:
+            if event in _COALESCED_EVENTS:
+                self._coalesced_at[event] = len(self.history)
+            self.history.append(msg)
+        if event not in _RUN_ONLY_EVENTS and not (event == "warning" and stage in _RUN_ONLY_WARNING_STAGES):
+            self._replayable.append((event, stage, self.progress, data))
         for q in list(self.clients):
             q.put_nowait((msg, terminal))
 
@@ -245,21 +292,37 @@ class StreamingPipeline:
     async def _in_thread(self, fn, *args):
         return await self.loop.run_in_executor(self.executor, fn, *args)
 
+    def call_graph_query(self) -> Optional[CallGraphQuery]:
+        """Query view of the finished call graph (None until the call graph stage is done)."""
+        graph = self.results.get("call_graph")
+        if graph is None:
+            return None
+        if self._cg_query is None or self._cg_query.graph is not graph:
+            self._cg_query = CallGraphQuery(graph)
+        return self._cg_query
+
     # -------------------------------------------------------------------- run
     async def run(self) -> None:
         self.loop = asyncio.get_running_loop()
         index_task: Optional[asyncio.Task] = None
+        save = None
         try:
-            # Metadata first: its size decides whether the repository may be cloned at all.
-            await self._fetch_repo_meta()
-            self._check_repo_size()
-            await self._clone_repo()
-            await self._scan_files()
+            self.emit("clone_progress", "Cloning", 1, {"phase": "Checking for a cached analysis"})
+            cached = await self._load_cached()
+            if cached:
+                store = await self._replay_cached(cached)
+            else:
+                store = self._store_in_cache
+                # Metadata first: its size decides whether the repository may be cloned at all.
+                await self._fetch_repo_meta()
+                self._check_repo_size()
+                await self._clone_repo()
+                await self._scan_files()
 
-            index_task = asyncio.create_task(self._build_search_index())
-            report_input = await self._run_deep_analysis()
-            await self._generate_ai_report(report_input, index_task)
-            await index_task
+                index_task = asyncio.create_task(self._build_search_index())
+                await self._run_deep_analysis()
+                await self._generate_ai_report(self._report_input(), index_task)
+                await index_task
 
             self.emit("analysis_complete", "Complete", 100, {
                 "message": "All done",
@@ -267,7 +330,10 @@ class StreamingPipeline:
                 "duration_seconds": round(time.time() - self.started_at, 1),
                 "warnings": self.warnings,
                 "search_index": self.vector_index.info(),
+                "commit": self.commit_sha,
+                "cached": self.from_cache,
             }, terminal=True)
+            save = store
         except (asyncio.CancelledError, PipelineCancelled):
             self.cancelled = True
             if index_task and not index_task.done():
@@ -288,8 +354,15 @@ class StreamingPipeline:
                 self._abandon_timer = None
             self.chunks = []
             self.analyzer._file_contents.clear()
-            self.executor.shutdown(wait=False, cancel_futures=True)
             await asyncio.to_thread(remove_tree, self.repo_path)
+            if save:
+                try:
+                    await asyncio.to_thread(save)
+                except Exception as e:
+                    print(f"[{self.repo_id}] caching failed: {e!r}")
+            self._replayable = []  # only needed to fill the cache
+            self._cache_chunks = []
+            self.executor.shutdown(wait=False, cancel_futures=True)
 
     # ---------------------------------------------------------- stage 1: clone
     def _owner_and_name(self) -> Optional[Tuple[str, str]]:
@@ -415,8 +488,13 @@ class StreamingPipeline:
             m = re.search(r"(?:fatal|error): [^\n]+", detail)
             reason = m.group(0).strip().rstrip("'") if m else "repository not found, private, or unreachable"
             raise PipelineError(f"Clone failed: {reason}")
+        repo = Repo(self.repo_path)
         try:
-            return Repo(self.repo_path).active_branch.name
+            self.commit_sha = repo.head.commit.hexsha   # the cache key of this analysis
+        except Exception:
+            pass
+        try:
+            return repo.active_branch.name
         except Exception:
             return None
 
@@ -463,8 +541,8 @@ class StreamingPipeline:
         self.emit("file_tree", "Scanning", 50, tree)
 
     # -------------------------------------------------- stage 3: deep analysis
-    async def _run_deep_analysis(self) -> Dict[str, Any]:
-        """Runs the static analysis stages; returns the metadata the AI report is written from."""
+    async def _run_deep_analysis(self) -> None:
+        """Runs the static analysis stages (results land in `self.results`)."""
         a = self.analyzer
         stage = "Analyzing"
 
@@ -489,11 +567,13 @@ class StreamingPipeline:
         })
 
         file_deps = await self._in_thread(a._build_file_dependencies)
+        self.results["file_dependencies"] = file_deps
         self.emit("file_dependencies", stage, 66, file_deps)
 
         call_graph = await self._in_thread(a._build_call_graph, file_deps, frameworks, databases)
         self.results["call_graph"] = call_graph
-        self.emit("call_graph", stage, 74, call_graph)
+        # Only the summary is streamed; the graph itself is served by /api/callgraph/...
+        self.emit("call_graph", stage, 74, await self._in_thread(lambda: self.call_graph_query().summary()))
 
         def _arch():
             return a._architecture(frameworks, databases, file_deps, entry_points)
@@ -512,35 +592,40 @@ class StreamingPipeline:
         self.results["quickstart"] = quickstart
         self.emit("quickstart_ready", stage, 84, quickstart)
 
+    def _report_input(self) -> Dict[str, Any]:
+        """The metadata the AI report is written from (also rebuilt for cached analyses)."""
+        r = self.results
         return {
             "repoMeta": self.repo_meta,
-            "languages": languages,
-            "frameworks": frameworks,
-            "databases": databases,
-            "entryPoints": entry_points,
-            "keyFiles": key_files,
+            "languages": r.get("languages"),
+            "frameworks": r.get("frameworks"),
+            "databases": r.get("databases"),
+            "entryPoints": r.get("entry_points"),
+            "keyFiles": r.get("key_files"),
             "complexity": {"fileList": [
                 {"file": rel, "lines": m.get("lines", 0),
                  "functions": m.get("functions", []), "classes": m.get("classes", [])}
-                for rel, m in a.files.items()
+                for rel, m in self.analyzer.files.items()
             ]},
-            "quickstart": quickstart,
-            "file_dependencies": file_deps,
+            "quickstart": r.get("quickstart"),
+            "file_dependencies": r.get("file_dependencies"),
         }
 
     # ------------------------------------------------------ stage 4: AI report
-    async def _generate_ai_report(self, report_input: Dict[str, Any], index_task: asyncio.Task) -> None:
+    async def _generate_ai_report(self, report_input: Dict[str, Any],
+                                  index_task: Optional[asyncio.Task]) -> None:
         """
         Write the report from retrieved code. The index finishes long after the static analysis
         (seconds vs minutes on big repos), so wait for it, but at most AI_REPORT_INDEX_WAIT_SECONDS;
         then use the part that is already searchable (product code is embedded first).
+        `index_task` is None when the index is already built (a shared cached analysis).
         """
         stage = "AI Report"
         try:
             grounding = None
             if groq_api_key():  # without a key the report is an error message; don't wait for it
                 await self._chunks_ready.wait()  # chunking is quick; embedding is what takes time
-                waiting = not index_task.done()
+                waiting = index_task is not None and not index_task.done()
                 self.emit("ai_report_started", stage, 86, {
                     "waiting_for_index": waiting,
                     "max_wait_seconds": config.AI_REPORT_INDEX_WAIT_SECONDS,
@@ -560,33 +645,52 @@ class StreamingPipeline:
                     a.files, config.AI_REPORT_CODE_CHARS, self.results.get("frameworks"),
                     self.results.get("databases")))
             report = await AIAnalyzer(report_input, grounding).generate_report()
-            self.emit("ai_report_ready", stage, 92, report)
         except Exception as e:
             print(f"[{self.repo_id}] AI report failed: {e!r}")
             self.warn(stage, "AI report failed.")
-            self.emit("ai_report_ready", stage, 92, {"error": "Failed to generate AI report."})
+            report = {"error": "Failed to generate AI report."}
         finally:
             self.chunks = []  # the index keeps what it embedded; drop the rest
+        # A failed report is not cached: a later run of the same commit tries again.
+        if not (isinstance(report, dict) and report.get("error")):
+            self.results["ai_report"] = report
+        self.emit("ai_report_ready", stage, 92, report)
 
     # ----------------------------------------------- concurrent: vector index
-    async def _build_search_index(self) -> None:
-        stage = "Indexing"
-        index = self.vector_index
-
-        def _chunk():
-            chunker = CodeChunker()
-            chunks = []
-            for rel, meta in self.analyzer.files.items():
+    def _chunk_files(self) -> List[CodeChunk]:
+        """Chunks of primary code plus docs/config files. Test, generated and vendored source
+        files are skipped (they slow indexing down and crowd out the product's own code) unless
+        no other code is left."""
+        chunker = CodeChunker()
+        chunks: List[CodeChunk] = []
+        other: List[Tuple[str, dict]] = []
+        for rel, meta in self.analyzer.files.items():
+            if meta.get("skipped"):
+                continue
+            if config.INDEX_SKIP_NON_PRIMARY and non_primary_reason(rel):
+                other.append((rel, meta))
+                continue
+            content = self.analyzer._file_contents.get(rel) or meta.get("content", "")
+            chunks.extend(chunker.chunk_file(rel, content, meta.get("language", ""), meta.get("symbols")))
+        self.vector_index.skipped_files = len(other) if chunks else 0
+        if not chunks:
+            for rel, meta in other:
                 content = self.analyzer._file_contents.get(rel) or meta.get("content", "")
                 chunks.extend(chunker.chunk_file(rel, content, meta.get("language", ""), meta.get("symbols")))
-            # README, docs/, Dockerfile, compose, CI, .env.example, Makefile (tagged docs/config)
-            chunks.extend(collect_doc_chunks(str(self.repo_path), self.analyzer._keep_dir))
-            return chunks
+        # README, docs/, Dockerfile, compose, CI, .env.example, Makefile (tagged docs/config)
+        chunks.extend(collect_doc_chunks(str(self.repo_path), self.analyzer._keep_dir))
+        return chunks
 
+    async def _build_search_index(self, chunks: Optional[List[CodeChunk]] = None) -> None:
+        stage = "Indexing"
+        index = self.vector_index
         try:
+            if chunks is None:
+                chunks = await self._in_thread(self._chunk_files)
             # Chunked even without vector search: the AI report quotes entry points and key files.
-            chunks = await self._in_thread(_chunk)
             self.chunks = chunks
+            if get_cache() is not None:
+                self._cache_chunks = chunks
         finally:
             self._chunks_ready.set()
 
@@ -611,7 +715,141 @@ class StreamingPipeline:
                                       "searchable": done > 0})
 
         # Dedicated thread so a long embedding job never starves the analysis pool.
-        await asyncio.to_thread(index.build, chunks, _progress)
+        await asyncio.to_thread(index.build, chunks, _progress, get_cache())
         if index.status != "ready":
             self.warn(stage, index.error or "Semantic index unavailable; search falls back to keywords.")
         self.emit("search_index_ready", stage, None, index.info())
+
+    # ------------------------------------------------------------- analysis cache
+    def _ls_remote_head(self) -> Optional[str]:
+        """Current commit of the default branch, without cloning (None when unknown).
+        Killed like a clone when the pipeline is cancelled."""
+        if self.cancelled:
+            raise PipelineCancelled()
+        try:
+            proc = subprocess.Popen(
+                ["git", "ls-remote", "--", self.repo_url, "HEAD"], stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, start_new_session=True,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        self._clone_proc = proc
+        if self.cancelled:   # cancel() ran before the process handle was published
+            _kill_tree(proc)
+        try:
+            stdout, _ = proc.communicate(timeout=max(1, config.LS_REMOTE_TIMEOUT_SECONDS))
+        except subprocess.TimeoutExpired:
+            _kill_tree(proc)
+            proc.communicate()
+            return None
+        finally:
+            self._clone_proc = None
+        if self.cancelled:
+            raise PipelineCancelled()
+        m = re.match(r"([0-9a-f]{40})\s+HEAD$", (stdout or "").strip(), re.M) if proc.returncode == 0 else None
+        return m.group(1) if m else None
+
+    async def _load_cached(self) -> Optional[Dict[str, Any]]:
+        cache = get_cache()
+        if cache is None:
+            return None
+        sha = await self._in_thread(self._ls_remote_head)
+        if not sha:
+            return None  # unreachable or private: the clone reports the real error
+        key = analysis_key(self.repo_url, sha)
+        live = _live_analyses.get(key)
+        if live is not None:
+            # Another session shows this commit right now: share its data instead of a copy.
+            self._live = live
+            payload = live.payload
+        else:
+            payload = await self._in_thread(cache.get_analysis, key)
+        if not payload or payload.get("format") != CACHE_FORMAT:
+            return None
+        self.commit_sha = sha
+        return payload
+
+    async def _replay_cached(self, payload: Dict[str, Any]):
+        """Serve a cached analysis of the same commit: replay events, rebuild the index.
+        Returns the cache write to run once the session is done, if any."""
+        self.from_cache = True
+        self.repo_meta.update(payload.get("repo_meta") or {})
+        self.analyzer.files = payload.get("files") or {}
+        self.analyzer.found_routes = payload.get("found_routes") or []
+        self.results = payload.get("results") or {}
+        for event, stage, progress, data in payload.get("events") or []:
+            if event == "warning":
+                self.warnings.append(data.get("message", ""))
+            self.emit(event, stage, progress, data)
+
+        index_task: Optional[asyncio.Task] = None
+        if self._live is not None and self._live.index.status == "ready":
+            self.vector_index = self._live.index
+            # Only needed when the report is rewritten; the shared index holds the chunks.
+            self.chunks = list(self.vector_index._data[0])
+            self._chunks_ready.set()
+            self.emit("search_index_ready", "Indexing", None, self.vector_index.info())
+        else:
+            chunks = [CodeChunk(**c) for c in payload.get("chunks") or []]
+            self.vector_index.skipped_files = payload.get("index_skipped_files", 0)
+            index_task = asyncio.create_task(self._build_search_index(chunks))
+
+        store = None
+        try:
+            if "ai_report" in self.results:
+                self.emit("ai_report_ready", "AI Report", 92, self.results["ai_report"])
+            else:  # the stored run's report failed: try again
+                await self._generate_ai_report(self._report_input(), index_task)
+                if "ai_report" in self.results:
+                    store = self._store_ai_report
+            if index_task:
+                await index_task
+        except BaseException:
+            if index_task and not index_task.done():
+                index_task.cancel()
+            raise
+        self.chunks = []
+        if index_task:
+            self._share(payload)
+        return store
+
+    def _share(self, payload: Dict[str, Any]) -> None:
+        """Offer this session's finished data to later sessions of the same commit."""
+        if self.vector_index.status != "ready" or not self.commit_sha:
+            return
+        # The shared index already holds the chunks.
+        self._live = _LiveAnalysis({**payload, "chunks": []}, self.vector_index)
+        _live_analyses[analysis_key(self.repo_url, self.commit_sha)] = self._live
+
+    def _store_in_cache(self) -> None:
+        """Save a finished analysis for the next request of this commit (blocking)."""
+        cache = get_cache()
+        if cache is None or not self.commit_sha:
+            return
+        t = time.time()
+        payload = {
+            "format": CACHE_FORMAT,
+            "repo_url": self.repo_url,
+            "commit": self.commit_sha,
+            "repo_meta": self.repo_meta,
+            # The report is replayed from results["ai_report"], or regenerated when missing.
+            "events": [e for e in self._replayable if e[1] != "AI Report"],
+            "results": self.results,
+            "files": self.analyzer.files,
+            "found_routes": self.analyzer.found_routes,   # the AI report's grounding needs them
+            "chunks": [c.to_dict() for c in self._cache_chunks],
+            "index_skipped_files": self.vector_index.skipped_files,
+        }
+        cache.put_analysis(analysis_key(self.repo_url, self.commit_sha), self.repo_url, self.commit_sha, payload)
+        self._share(payload)
+        print(f"[{self.repo_id}] cached {self.repo_url}@{self.commit_sha[:12]} in {time.time() - t:.1f}s", flush=True)
+
+    def _store_ai_report(self) -> None:
+        """Add an AI report regenerated on replay to the stored analysis (blocking)."""
+        cache = get_cache()
+        key = analysis_key(self.repo_url, self.commit_sha)
+        stored = cache.get_analysis(key) if cache else None
+        if stored:
+            stored["results"]["ai_report"] = self.results["ai_report"]
+            cache.put_analysis(key, self.repo_url, self.commit_sha, stored)
