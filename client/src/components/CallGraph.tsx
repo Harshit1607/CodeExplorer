@@ -202,6 +202,7 @@ export default function CallGraph({ sessionId, summary, isStreaming }: CallGraph
         remember(Object.values(data.nodes) as CallGraphBrief[]);
         setSubgraph(data.nodes);
         setTruncated(!!data.truncated);
+        setError(null);
       })
       .catch(err => { if (!cancelled) setError(errorMessage(err)); });
     return () => { cancelled = true; };
@@ -219,6 +220,7 @@ export default function CallGraph({ sessionId, summary, isStreaming }: CallGraph
         if (cancelled) return;
         remember([data, ...data.calls, ...data.called_by]);
         setNodeDetail(data);
+        setError(null);
       })
       .catch(err => { if (!cancelled) setError(errorMessage(err)); });
     return () => { cancelled = true; };
