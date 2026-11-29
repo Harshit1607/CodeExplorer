@@ -177,10 +177,14 @@ class AnalysisCache:
             print(f"[cache] eviction failed: {e}")
 
     # ------------------------------------------------------------------ eviction
+    def _embedding_row_bytes(self, conn: sqlite3.Connection) -> int:
+        row = conn.execute("SELECT LENGTH(vec) FROM embeddings LIMIT 1").fetchone()
+        return (row[0] if row else 0) + 40
+
     def _sizes(self, conn: sqlite3.Connection) -> int:
         analyses = conn.execute("SELECT COALESCE(SUM(size), 0) FROM analyses").fetchone()[0]
-        embeddings = conn.execute("SELECT COALESCE(SUM(LENGTH(vec) + 40), 0) FROM embeddings").fetchone()[0]
-        return analyses + embeddings
+        n_embeddings = conn.execute("SELECT COUNT(*) FROM embeddings").fetchone()[0]
+        return analyses + n_embeddings * self._embedding_row_bytes(conn)
 
     def _enforce_limit(self, conn: sqlite3.Connection) -> None:
         """Drop least recently used analyses / embedding batches until under the budget."""
@@ -194,11 +198,10 @@ class AnalysisCache:
                 conn.execute("DELETE FROM analyses WHERE key = ?", (a[0],))
                 total -= a[1]
             else:
-                freed = conn.execute("""SELECT COALESCE(SUM(LENGTH(vec) + 40), 0) FROM
-                    (SELECT vec FROM embeddings ORDER BY last_used LIMIT 2000)""").fetchone()[0]
-                conn.execute("""DELETE FROM embeddings WHERE rowid IN
-                    (SELECT rowid FROM embeddings ORDER BY last_used LIMIT 2000)""")
-                total -= freed
+                row_bytes = self._embedding_row_bytes(conn)
+                deleted = conn.execute("""DELETE FROM embeddings WHERE rowid IN
+                    (SELECT rowid FROM embeddings ORDER BY last_used LIMIT 2000)""").rowcount
+                total -= deleted * row_bytes
 
     def stats(self) -> Dict[str, Any]:
         if not self._ready:
