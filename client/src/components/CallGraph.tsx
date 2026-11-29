@@ -192,7 +192,7 @@ export default function CallGraph({ sessionId, summary, isStreaming }: CallGraph
     }
     let cancelled = false;
     const params = new URLSearchParams();
-    pinnedKey.split('\n').slice(0, MAX_PINNED).forEach(id => params.append('ids', id));
+    pinnedKey.split('\n').forEach(id => params.append('ids', id));
     params.set('depth', String(graphDepth));
     params.set('include_secondary', String(includeSecondary));
     params.set('max_nodes', String(GRAPH_MAX_NODES));
@@ -249,6 +249,7 @@ export default function CallGraph({ sessionId, summary, isStreaming }: CallGraph
           }
         } else {
           newSet.add(funcId);
+          if (newSet.size > MAX_PINNED) newSet.delete(newSet.values().next().value!);
           setSelectedFunction(funcId);
         }
         return newSet;
