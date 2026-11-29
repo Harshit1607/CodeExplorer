@@ -144,13 +144,14 @@ def test_analysis_cache_roundtrip_and_eviction(tmp_path):
     cache.put_embeddings([(k, vec)])
     assert np.array_equal(cache.get_embeddings([k, b"missing"])[k], vec)
 
-    # Over budget: least recently used rows go first.
+    # Over budget: least recently used rows go first. Each ~400 KB blob fits on its own,
+    # two fit in the 1 MB budget together, a third does not.
     rng = np.random.default_rng(0)
     for i in range(3):
-        blob = {"format": 1, "noise": rng.integers(0, 1 << 30, 40_000).tolist()}
+        blob = {"format": 1, "noise": rng.integers(0, 1 << 30, 85_000).tolist()}
         cache.put_analysis(f"o/r@{i}", "u", str(i), blob)
-    stats = cache.stats()
-    assert stats["bytes"] <= cache.max_bytes
+    assert cache.get_analysis("o/r@0") is None
+    assert cache.get_analysis("o/r@1") is not None
     assert cache.get_analysis("o/r@2") is not None
 
 

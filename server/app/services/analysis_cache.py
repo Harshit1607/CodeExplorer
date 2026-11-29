@@ -203,15 +203,6 @@ class AnalysisCache:
                     (SELECT rowid FROM embeddings ORDER BY last_used LIMIT 2000)""").rowcount
                 total -= deleted * row_bytes
 
-    def stats(self) -> Dict[str, Any]:
-        if not self._ready:
-            return {"enabled": False, "error": self.error}
-        with self._connect() as conn:
-            n_a = conn.execute("SELECT COUNT(*) FROM analyses").fetchone()[0]
-            n_e = conn.execute("SELECT COUNT(*) FROM embeddings").fetchone()[0]
-            return {"enabled": True, "analyses": n_a, "embeddings": n_e,
-                    "bytes": self._sizes(conn), "max_bytes": self.max_bytes}
-
 
 def _compress_json(payload: Dict[str, Any]) -> bytes:
     """zlib-compressed JSON, encoded piece by piece: a big repository's payload is ~100 MB
