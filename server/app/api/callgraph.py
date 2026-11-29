@@ -19,11 +19,6 @@ def _query(session_id: str) -> CallGraphQuery:
     return q
 
 
-@router.get("/callgraph/{session_id}/summary")
-def callgraph_summary(session_id: str):
-    return _query(session_id).summary()
-
-
 @router.get("/callgraph/{session_id}/functions")
 def callgraph_functions(
     session_id: str,

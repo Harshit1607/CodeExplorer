@@ -81,6 +81,8 @@ type ListRow = { kind: 'file'; file: string } | { kind: 'fn'; fn: CallGraphBrief
 const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
 const PAGE_SIZE = 200;
 const GRAPH_MAX_NODES = 150;
+const MAX_PINNED = 50;
+const MAX_QUERY_LENGTH = 200;
 const FILE_ROW_HEIGHT = 26;
 const FN_ROW_HEIGHT = 54;
 
@@ -88,7 +90,8 @@ function errorMessage(err: any): string {
   if (err?.response?.status === 404) {
     return 'This analysis session has expired. Run the analysis again (an unchanged commit loads from cache in seconds).';
   }
-  return err?.response?.data?.detail || err?.message || 'Could not load the call graph.';
+  const detail = err?.response?.data?.detail;
+  return (typeof detail === 'string' && detail) || err?.message || 'Could not load the call graph.';
 }
 
 export default function CallGraph({ sessionId, summary, isStreaming }: CallGraphProps) {
@@ -124,7 +127,7 @@ export default function CallGraph({ sessionId, summary, isStreaming }: CallGraph
   const remember = (items: CallGraphBrief[]) => items.forEach(f => known.current.set(f.id, f));
 
   useEffect(() => {
-    const t = setTimeout(() => setDebouncedQuery(searchQuery.trim()), 200);
+    const t = setTimeout(() => setDebouncedQuery(searchQuery.trim().slice(0, MAX_QUERY_LENGTH)), 200);
     return () => clearTimeout(t);
   }, [searchQuery]);
 
@@ -189,7 +192,7 @@ export default function CallGraph({ sessionId, summary, isStreaming }: CallGraph
     }
     let cancelled = false;
     const params = new URLSearchParams();
-    pinnedKey.split('\n').forEach(id => params.append('ids', id));
+    pinnedKey.split('\n').slice(0, MAX_PINNED).forEach(id => params.append('ids', id));
     params.set('depth', String(graphDepth));
     params.set('include_secondary', String(includeSecondary));
     params.set('max_nodes', String(GRAPH_MAX_NODES));
@@ -936,6 +939,7 @@ export default function CallGraph({ sessionId, summary, isStreaming }: CallGraph
                 type="text"
                 placeholder="Search functions or files..."
                 value={searchQuery}
+                maxLength={MAX_QUERY_LENGTH}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 className="w-full px-3 py-1.5 pl-8 text-sm bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 rounded-lg"
               />

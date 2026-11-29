@@ -106,7 +106,6 @@ Frontend (React + Vite) communicates with Backend (FastAPI) over HTTP APIs.
   - `ai_report_ready`: AI-generated architecture summary with `sources` and `grounding` (see AI Analyzer)
   - `search_index_progress` / `search_index_ready`: Vector index build status (runs concurrently)
   - `warning`: Non-fatal problems (analysis continues); `error`: fatal failure; `analysis_complete`: done (includes `commit` and `cached: true` when served from the analysis cache)
-- `GET /api/callgraph/{session_id}/summary` — The call-graph summary.
 - `GET /api/callgraph/{session_id}/functions?q=&file=&include_secondary=&sort=&offset=&limit=` — A page (≤ 500) of functions with call counts and `category`: substring search, one file (`file=`), or top-N (`sort=called`). Functions in tests, examples and docs are excluded unless `include_secondary=true` (or unless the repository has nothing else).
 - `GET /api/callgraph/{session_id}/node?id=&include_secondary=` — One function with its callers and callees.
 - `GET /api/callgraph/{session_id}/neighbourhood?ids=&depth=&include_secondary=&max_nodes=` — The given functions plus callees' callees and callers' callers up to `depth` hops, breadth first, at most `max_nodes` (≤ 400). Used to draw the graph.
