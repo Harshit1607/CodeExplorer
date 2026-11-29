@@ -1,7 +1,7 @@
 import { useState, useMemo, useCallback, useEffect, useRef } from 'react';
 import * as d3 from 'd3';
 import VirtualList from './VirtualList';
-import { isTestPath } from '../lib/pathFilters';
+import { isSecondaryPath } from '../lib/pathFilters';
 
 const GRAPH_MAX_FILES = 300;
 const FILE_ROW_HEIGHT = 54;
@@ -49,7 +49,7 @@ export default function FileDependencies({ files, fileDependencies }: FileDepend
   const graphMode: string = 'selected';
   const [graphDepth, setGraphDepth] = useState(2);
   const [showExternal, setShowExternal] = useState(false);
-  const [includeTests, setIncludeTests] = useState(false);
+  const [includeSecondary, setIncludeSecondary] = useState(false);
   const [graphTruncated, setGraphTruncated] = useState(false);
   const svgRef = useRef<SVGSVGElement>(null);
 
@@ -82,13 +82,17 @@ export default function FileDependencies({ files, fileDependencies }: FileDepend
   const fileList = useMemo(() => {
     return Object.keys(files || {}).map(normalizePath).sort();
   }, [files, normalizePath]);
-  const testFiles = useMemo(() => new Set(fileList.filter(isTestPath)), [fileList]);
+  // Tests, examples and docs; only hidden when other files are left to show.
+  const secondaryFiles = useMemo(() => {
+    const secondary = fileList.filter(isSecondaryPath);
+    return new Set(secondary.length < fileList.length ? secondary : []);
+  }, [fileList]);
 
-  // Filter files based on search (tests are hidden unless asked for)
+  // Filter files based on search (tests, examples and docs are hidden unless asked for)
   const filteredFiles = useMemo(() => {
     const query = searchQuery.toLowerCase();
-    return fileList.filter(f => (includeTests || !testFiles.has(f)) && (!query || f.toLowerCase().includes(query)));
-  }, [fileList, searchQuery, includeTests, testFiles]);
+    return fileList.filter(f => (includeSecondary || !secondaryFiles.has(f)) && (!query || f.toLowerCase().includes(query)));
+  }, [fileList, searchQuery, includeSecondary, secondaryFiles]);
 
   // Create normalized dependency map
   const normalizedDeps = useMemo(() => {
@@ -238,8 +242,8 @@ export default function FileDependencies({ files, fileDependencies }: FileDepend
 
       // Track which links we've already added to avoid duplicates
       const addedLinks = new Set<string>();
-      // Hidden tests are skipped (unless pinned); big hubs are capped to keep the graph usable.
-      const hidden = (file: string) => !includeTests && testFiles.has(file) && !expandedFiles.has(file);
+      // Hidden tests, examples and docs are skipped (unless pinned); big hubs are capped to keep the graph usable.
+      const hidden = (file: string) => !includeSecondary && secondaryFiles.has(file) && !expandedFiles.has(file);
 
       const collectDeps = (file: string, depth: number, direction: 'deps' | 'usedBy', isExpandedFile: boolean) => {
         if (depth > graphDepth || hidden(file)) return;
@@ -550,7 +554,7 @@ export default function FileDependencies({ files, fileDependencies }: FileDepend
     return () => {
       simulation.stop();
     };
-  }, [displayMode, graphMode, selectedFile, expandedFiles, graphDepth, showExternal, normalizedDeps, reverseDependencies, circularFiles, handleNodeClick, includeTests, testFiles]);
+  }, [displayMode, graphMode, selectedFile, expandedFiles, graphDepth, showExternal, normalizedDeps, reverseDependencies, circularFiles, handleNodeClick, includeSecondary, secondaryFiles]);
 
   // Statistics
   const stats = useMemo(() => ({
@@ -695,15 +699,17 @@ export default function FileDependencies({ files, fileDependencies }: FileDepend
               )}
             </div>
 
-            <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400 mb-2" title="Test files are hidden from the list and the graph unless this is on">
-              <input
-                type="checkbox"
-                checked={includeTests}
-                onChange={(e) => setIncludeTests(e.target.checked)}
-                className="rounded"
-              />
-              Show tests ({testFiles.size.toLocaleString()})
-            </label>
+            {secondaryFiles.size > 0 && (
+              <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400 mb-2" title="Tests, examples and docs are hidden from the list and the graph unless this is on">
+                <input
+                  type="checkbox"
+                  checked={includeSecondary}
+                  onChange={(e) => setIncludeSecondary(e.target.checked)}
+                  className="rounded"
+                />
+                Show tests, examples &amp; docs ({secondaryFiles.size.toLocaleString()})
+              </label>
+            )}
 
             <VirtualList
               items={filteredFiles}

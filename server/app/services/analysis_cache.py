@@ -41,7 +41,8 @@ _APP_DIR = Path(__file__).resolve().parent.parent
 def _code_version() -> str:
     """Hash of the analysis code (app/services, app/core) and output-changing settings."""
     h = hashlib.sha1(f"{SCHEMA_VERSION}|{config.INDEX_SKIP_NON_PRIMARY}|{config.MAX_ANALYZE_BYTES}|"
-                     f"{config.MAX_AVG_LINE_LENGTH}".encode())
+                     f"{config.MAX_AVG_LINE_LENGTH}|{config.DOC_INDEX_MAX_FILES}|"
+                     f"{config.DOC_INDEX_MAX_CHUNKS}|{config.AI_REPORT_CODE_CHARS}".encode())
     for sub in ("services", "core"):
         for path in sorted((_APP_DIR / sub).glob("*.py")):
             h.update(path.name.encode())

@@ -4,8 +4,10 @@ Streaming analysis pipeline.
 Stages (progress is monotonic):
    0-15  Clone          clone_progress, repo_meta
   15-50  Scan           scan_started, file_complexity_batch, file_tree
-  50-95  Deep analysis  language_dist, key_files, framework_detected, file_dependencies,
-                        call_graph, architecture_ready, quickstart_ready, ai_report_ready
+  50-85  Deep analysis  language_dist, key_files, framework_detected, file_dependencies,
+                        call_graph, architecture_ready, quickstart_ready
+  86-92  AI report      ai_report_started, ai_report_ready   (waits for the search index, bounded,
+                        so the report is written from retrieved code; see report_grounding.py)
    ||    Search index   search_index_progress, search_index_ready   (runs concurrently)
   100    Done           analysis_complete
 
@@ -22,7 +24,9 @@ import asyncio
 import json
 import os
 import re
+import signal
 import subprocess
+import threading
 import time
 import uuid
 import weakref
@@ -37,12 +41,14 @@ from git import Repo, RemoteProgress
 from app.core import config
 from app.services.ai_analyzer import AIAnalyzer
 from app.services.analysis_cache import analysis_key, get_cache
-from app.services.architecture_service import ArchitectureAnalyzer
 from app.services.call_graph_query import CallGraphQuery
 from app.services.code_analyzer import CodeAnalyzer
 from app.services.code_chunker import CodeChunk, CodeChunker
+from app.services.doc_files import collect_doc_chunks
 from app.services.fs_utils import remove_tree
+from app.services.llm import groq_api_key
 from app.services.path_filters import non_primary_reason
+from app.services.report_grounding import build_report_grounding
 from app.services.vector_index import VectorIndex
 
 # Progress events where only the latest one matters: a reconnect replays just that one.
@@ -69,7 +75,50 @@ HEARTBEAT = ": heartbeat\n\n"
 
 
 class PipelineError(Exception):
-    """Fatal error: the analysis cannot continue."""
+    """Fatal error: the analysis cannot continue. Its message is shown to the user."""
+
+
+class PipelineCancelled(Exception):
+    """Raised inside worker threads to stop work for a cancelled pipeline."""
+
+
+INTERNAL_ERROR_MESSAGE = "The analysis failed because of an internal error. Please try again."
+
+# Clone folders are named `<session uuid>-<8 hex>`; only names like that are ever deleted
+# from CLONE_DIR, so pointing it at a shared directory can't wipe unrelated files.
+_CLONE_NAME_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(-[0-9a-f]{8})?$")
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """Kill git and its helpers (git-remote-https, index-pack), which hold its stderr pipe open."""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)   # git leads its own process group (start_new_session)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if proc.poll() is None:
+        proc.kill()
+
+
+def clean_clone_dir(base_dir: Optional[str] = None) -> int:
+    """Delete clone folders left behind by a previous server run. Returns how many were removed."""
+    base_dir = base_dir or config.CLONE_DIR
+    try:
+        names = os.listdir(base_dir)
+    except OSError:
+        return 0
+    removed = 0
+    for name in names:
+        path = os.path.join(base_dir, name)
+        if _CLONE_NAME_RE.match(name) and os.path.isdir(path) and not os.path.islink(path):
+            remove_tree(path)
+            removed += 1
+    if removed:
+        print(f"Removed {removed} orphaned clone folder(s) from {base_dir}")
+    return removed
 
 
 def format_sse(event: str, stage: str, progress: int, data: Any) -> str:
@@ -118,9 +167,9 @@ class StreamingPipeline:
         self.repo_url = repo_url.strip().rstrip("/")
         self.repo_id = str(uuid.UUID(session_id)) if session_id else str(uuid.uuid4())
 
-        base = os.environ.get("TEMP", "C:\\temp") if os.name == "nt" else "/tmp"
-        self.base_dir = os.path.join(base, "codeexplorer")
-        self.repo_path = os.path.join(self.base_dir, self.repo_id)
+        self.base_dir = config.CLONE_DIR
+        # Unique per pipeline, so a restarted session never shares a folder with the old one.
+        self.repo_path = os.path.join(self.base_dir, f"{self.repo_id}-{uuid.uuid4().hex[:8]}")
         os.makedirs(self.base_dir, exist_ok=True)
 
         self.analyzer = CodeAnalyzer(self.repo_path)
@@ -139,14 +188,23 @@ class StreamingPipeline:
         self.warnings: List[str] = []
         # Deep-analysis results kept server-side for chat / search (filled as stages finish).
         self.results: Dict[str, Any] = {}
+        # Every chunk (code + docs/config), kept until the AI report has picked its excerpts.
+        self.chunks: List[CodeChunk] = []
+        self._chunks_ready = asyncio.Event()
         self.commit_sha: Optional[str] = None
         self.from_cache = False
-        self._chunks: List[CodeChunk] = []
+        self._cache_chunks: List[CodeChunk] = []   # what the analysis cache stores for replay
         self._cg_query: Optional[CallGraphQuery] = None
         self._live: Optional[_LiveAnalysis] = None
         self.started_at = time.time()
         self.last_access = time.time()
         self.loop: Optional[asyncio.AbstractEventLoop] = None
+        self.client_key: Optional[str] = None   # who started it (per-client limit)
+        self.cancelled = False
+        self._task: Optional[asyncio.Task] = None
+        self._abandon_timer: Optional[asyncio.TimerHandle] = None
+        self._clone_proc: Optional[subprocess.Popen] = None
+        self._clone_timed_out = False
 
     # ------------------------------------------------------------------ events
     def touch(self) -> None:
@@ -157,11 +215,53 @@ class StreamingPipeline:
         q: asyncio.Queue = asyncio.Queue()
         self.clients.add(q)
         self.touch()
+        if self._abandon_timer:
+            self._abandon_timer.cancel()
+            self._abandon_timer = None
         return list(self.history), q
 
     def unsubscribe(self, q: asyncio.Queue) -> None:
         self.clients.discard(q)
         self.touch()
+        if not self.clients and self.running and self._abandon_timer is None:
+            # Nobody is watching: cancel after a grace period unless a viewer (re)connects.
+            loop = self.loop
+            if loop is None or loop.is_closed():
+                return
+            grace = max(0, config.ANALYSIS_ABANDON_GRACE_SECONDS)
+            loop.call_soon_threadsafe(self._arm_abandon_timer, grace)
+
+    def _arm_abandon_timer(self, grace: float) -> None:
+        if self._abandon_timer is None and not self.clients and self.running:
+            self._abandon_timer = self.loop.call_later(grace, self._cancel_if_abandoned)
+
+    def _cancel_if_abandoned(self) -> None:
+        self._abandon_timer = None
+        if not self.clients and self.running:
+            print(f"[{self.repo_id}] no viewers left; cancelling analysis")
+            self.cancel()
+
+    # ------------------------------------------------------------- lifecycle
+    @property
+    def running(self) -> bool:
+        """Still working and not cancelled (counts against the concurrency limits)."""
+        return not self.is_done and not self.cancelled
+
+    def start(self) -> asyncio.Task:
+        self.loop = asyncio.get_running_loop()
+        self._task = asyncio.create_task(self.run())
+        return self._task
+
+    def cancel(self) -> None:
+        """Stop the analysis: kill a running clone and cancel the pipeline task."""
+        if self.is_done or self.cancelled:
+            return
+        self.cancelled = True
+        proc = self._clone_proc
+        if proc and proc.poll() is None:
+            _kill_tree(proc)
+        if self._task and not self._task.done():
+            self._task.cancel()
 
     def emit(self, event: str, stage: str, progress: Optional[int] = None,
              data: Any = None, terminal: bool = False) -> None:
@@ -213,13 +313,15 @@ class StreamingPipeline:
                 store = await self._replay_cached(cached)
             else:
                 store = self._store_in_cache
-                meta_task = asyncio.create_task(self._fetch_repo_meta())
+                # Metadata first: its size decides whether the repository may be cloned at all.
+                await self._fetch_repo_meta()
+                self._check_repo_size()
                 await self._clone_repo()
-                await meta_task
                 await self._scan_files()
 
                 index_task = asyncio.create_task(self._build_search_index())
                 await self._run_deep_analysis()
+                await self._generate_ai_report(self._report_input(), index_task)
                 await index_task
 
             self.emit("analysis_complete", "Complete", 100, {
@@ -232,24 +334,35 @@ class StreamingPipeline:
                 "cached": self.from_cache,
             }, terminal=True)
             save = store
+        except (asyncio.CancelledError, PipelineCancelled):
+            self.cancelled = True
+            if index_task and not index_task.done():
+                index_task.cancel()
+            self.emit("error", "Pipeline", None,
+                      {"message": "The analysis was cancelled.", "fatal": True}, terminal=True)
         except Exception as e:
             if index_task and not index_task.done():
                 index_task.cancel()
             print(f"[{self.repo_id}] pipeline failed: {e!r}")
-            self.emit("error", "Pipeline", None, {"message": str(e), "fatal": True}, terminal=True)
+            message = str(e) if isinstance(e, PipelineError) else INTERNAL_ERROR_MESSAGE
+            self.emit("error", "Pipeline", None, {"message": message, "fatal": True}, terminal=True)
         finally:
             self.is_done = True
             self.touch()
+            if self._abandon_timer:
+                self._abandon_timer.cancel()
+                self._abandon_timer = None
+            self.chunks = []
             self.analyzer._file_contents.clear()
-            await self._in_thread(remove_tree, self.repo_path)
+            await asyncio.to_thread(remove_tree, self.repo_path)
             if save:
                 try:
-                    await self._in_thread(save)
+                    await asyncio.to_thread(save)
                 except Exception as e:
                     print(f"[{self.repo_id}] caching failed: {e!r}")
             self._replayable = []  # only needed to fill the cache
-            self._chunks = []
-            self.executor.shutdown(wait=False)
+            self._cache_chunks = []
+            self.executor.shutdown(wait=False, cancel_futures=True)
 
     # ---------------------------------------------------------- stage 1: clone
     def _owner_and_name(self) -> Optional[Tuple[str, str]]:
@@ -267,7 +380,8 @@ class StreamingPipeline:
         if config.GITHUB_TOKEN:
             headers["Authorization"] = f"Bearer {config.GITHUB_TOKEN}"
         try:
-            async with httpx.AsyncClient(timeout=10.0, headers=headers) as client:
+            # Renamed / transferred repositories answer with a redirect to the new location.
+            async with httpx.AsyncClient(timeout=10.0, headers=headers, follow_redirects=True) as client:
                 resp = await client.get(f"https://api.github.com/repos/{ids[0]}/{ids[1]}")
             if resp.status_code == 200:
                 meta = resp.json()
@@ -285,45 +399,104 @@ class StreamingPipeline:
             else:
                 self.warn("Cloning", f"GitHub API returned {resp.status_code} for repository metadata.")
         except Exception as e:
-            self.warn("Cloning", f"Could not fetch repository metadata: {e}")
+            print(f"[{self.repo_id}] repository metadata request failed: {e!r}")
+            self.warn("Cloning", "Could not fetch repository metadata from GitHub.")
+
+    def _check_repo_size(self) -> None:
+        """Refuse repositories above MAX_REPO_SIZE_MB (GitHub reports `size` in KB)."""
+        limit_mb = config.MAX_REPO_SIZE_MB
+        size_kb = self.repo_meta.get("size")
+        if limit_mb <= 0 or not isinstance(size_kb, (int, float)):
+            return
+        if size_kb > limit_mb * 1024:
+            raise PipelineError(f"Repository is too large to analyze ({size_kb / 1024:,.0f} MB; "
+                                f"this server's limit is {limit_mb:,} MB).")
 
     async def _clone_repo(self) -> None:
-        self.emit("clone_progress", "Cloning", 1, {"phase": "Starting clone"})
+        self.emit("clone_progress", "Cloning", 3, {"phase": "Starting clone"})
 
         progress = _CloneProgress(self)
-
-        def _clone():
-            remove_tree(self.repo_path)
-            repo = Repo.clone_from(self.repo_url, self.repo_path, depth=1,
-                                   single_branch=True, progress=progress)
-            try:
-                self.commit_sha = repo.head.commit.hexsha
-            except Exception:
-                pass
-            try:
-                return repo.active_branch.name
-            except Exception:
-                return None
-
         try:
-            branch = await self._in_thread(_clone)
+            branch = await self._in_thread(self._run_clone, progress)
+        except (PipelineError, PipelineCancelled):
+            raise
         except Exception as e:
-            # With a progress handler, git's stderr lands in progress.error_lines.
-            detail = "\n".join(progress.error_lines) + "\n" + str(getattr(e, "stderr", "") or e)
-            m = re.search(r"(?:fatal|error): [^\n]+", detail)
-            if m:
-                reason = m.group(0).strip().rstrip("'")
-            elif "exit code(128)" in detail:
-                reason = "repository not found, private, or unreachable"
-            else:
-                reason = detail.strip().splitlines()[-1][:300]
-            raise PipelineError(f"Clone failed: {reason}")
+            print(f"[{self.repo_id}] clone failed: {e!r}")
+            raise PipelineError("Clone failed: could not run git.")
 
         # Fallback metadata when the GitHub API was unavailable.
         if not self.repo_meta.get("default_branch") and branch:
             self.repo_meta["default_branch"] = branch
             self.emit("repo_meta", "Cloning", 14, self.repo_meta)
         self.emit("clone_progress", "Cloning", 15, {"phase": "Clone complete"})
+
+    def _run_clone(self, progress: RemoteProgress) -> Optional[str]:
+        """Shallow-clone into repo_path (blocking). Killed on timeout or cancellation."""
+        remove_tree(self.repo_path)
+        if self.cancelled:
+            raise PipelineCancelled()
+        cmd = ["git", "clone", "--depth", "1", "--single-branch", "--progress",
+               "--", self.repo_url, self.repo_path]
+        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}   # never wait for credentials
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE, env=env, start_new_session=True)
+        self._clone_proc = proc
+        if self.cancelled:   # cancel() ran before the process handle was published
+            _kill_tree(proc)
+
+        def _on_timeout():
+            if proc.poll() is None:
+                self._clone_timed_out = True
+                _kill_tree(proc)
+
+        timer = None
+        if config.CLONE_TIMEOUT_SECONDS > 0:
+            timer = threading.Timer(config.CLONE_TIMEOUT_SECONDS, _on_timeout)
+            timer.daemon = True
+            timer.start()
+        tail: List[str] = []
+        try:
+            # git separates progress updates with \r and messages with \n.
+            buf = b""
+            while True:
+                chunk = proc.stderr.read1(4096) if hasattr(proc.stderr, "read1") else proc.stderr.read(4096)
+                if not chunk:
+                    break
+                buf += chunk
+                *lines, buf = re.split(rb"[\r\n]", buf)
+                for raw in lines:
+                    line = raw.decode("utf-8", "replace").rstrip()
+                    if line:
+                        progress._parse_progress_line(line)
+                        tail = (tail + [line])[-20:]
+            if buf.strip():
+                tail.append(buf.decode("utf-8", "replace").strip())
+            code = proc.wait()
+        finally:
+            if timer:
+                timer.cancel()
+            if proc.stderr:
+                proc.stderr.close()
+            self._clone_proc = None
+
+        if self.cancelled:
+            raise PipelineCancelled()
+        if self._clone_timed_out:
+            raise PipelineError(f"Clone failed: timed out after {config.CLONE_TIMEOUT_SECONDS}s.")
+        if code != 0:
+            detail = "\n".join(progress.error_lines + tail)
+            m = re.search(r"(?:fatal|error): [^\n]+", detail)
+            reason = m.group(0).strip().rstrip("'") if m else "repository not found, private, or unreachable"
+            raise PipelineError(f"Clone failed: {reason}")
+        repo = Repo(self.repo_path)
+        try:
+            self.commit_sha = repo.head.commit.hexsha   # the cache key of this analysis
+        except Exception:
+            pass
+        try:
+            return repo.active_branch.name
+        except Exception:
+            return None
 
     # ----------------------------------------------------------- stage 2: scan
     async def _scan_files(self) -> None:
@@ -335,6 +508,8 @@ class StreamingPipeline:
             self.warn("Scanning", "No supported source files were found in this repository.")
 
         def _analyze(path: Path):
+            if self.cancelled:
+                return path, None
             return path, self.analyzer._analyze_file(path)
 
         done = 0
@@ -367,6 +542,7 @@ class StreamingPipeline:
 
     # -------------------------------------------------- stage 3: deep analysis
     async def _run_deep_analysis(self) -> None:
+        """Runs the static analysis stages (results land in `self.results`)."""
         a = self.analyzer
         stage = "Analyzing"
 
@@ -400,13 +576,7 @@ class StreamingPipeline:
         self.emit("call_graph", stage, 74, await self._in_thread(lambda: self.call_graph_query().summary()))
 
         def _arch():
-            return ArchitectureAnalyzer({
-                "files": a.files,
-                "frameworks": frameworks,
-                "databases": databases,
-                "file_dependencies": file_deps,
-                "entry_points": entry_points,
-            }).generate()
+            return a._architecture(frameworks, databases, file_deps, entry_points)
 
         self.emit("architecture_ready", stage, 80, await self._in_thread(_arch))
 
@@ -422,42 +592,77 @@ class StreamingPipeline:
         self.results["quickstart"] = quickstart
         self.emit("quickstart_ready", stage, 84, quickstart)
 
-        # ---- stage 4: AI report (network bound, runs while indexing continues)
-        await self._ai_report()
+    def _report_input(self) -> Dict[str, Any]:
+        """The metadata the AI report is written from (also rebuilt for cached analyses)."""
+        r = self.results
+        return {
+            "repoMeta": self.repo_meta,
+            "languages": r.get("languages"),
+            "frameworks": r.get("frameworks"),
+            "databases": r.get("databases"),
+            "entryPoints": r.get("entry_points"),
+            "keyFiles": r.get("key_files"),
+            "complexity": {"fileList": [
+                {"file": rel, "lines": m.get("lines", 0),
+                 "functions": m.get("functions", []), "classes": m.get("classes", [])}
+                for rel, m in self.analyzer.files.items()
+            ]},
+            "quickstart": r.get("quickstart"),
+            "file_dependencies": r.get("file_dependencies"),
+        }
 
-    async def _ai_report(self) -> None:
-        """Generate and emit the AI report from `self.results` (also used for cached analyses)."""
-        r, files = self.results, self.analyzer.files
+    # ------------------------------------------------------ stage 4: AI report
+    async def _generate_ai_report(self, report_input: Dict[str, Any],
+                                  index_task: Optional[asyncio.Task]) -> None:
+        """
+        Write the report from retrieved code. The index finishes long after the static analysis
+        (seconds vs minutes on big repos), so wait for it, but at most AI_REPORT_INDEX_WAIT_SECONDS;
+        then use the part that is already searchable (product code is embedded first).
+        `index_task` is None when the index is already built (a shared cached analysis).
+        """
+        stage = "AI Report"
         try:
-            report = await AIAnalyzer({
-                "repoMeta": self.repo_meta,
-                "languages": r.get("languages"),
-                "frameworks": r.get("frameworks"),
-                "databases": r.get("databases"),
-                "entryPoints": r.get("entry_points"),
-                "keyFiles": r.get("key_files"),
-                "complexity": {"fileList": [
-                    {"file": rel, "lines": m.get("lines", 0),
-                     "functions": m.get("functions", []), "classes": m.get("classes", [])}
-                    for rel, m in files.items()
-                ]},
-                "quickstart": r.get("quickstart"),
-                "file_dependencies": r.get("file_dependencies"),
-            }).generate_report()
+            grounding = None
+            if groq_api_key():  # without a key the report is an error message; don't wait for it
+                await self._chunks_ready.wait()  # chunking is quick; embedding is what takes time
+                waiting = index_task is not None and not index_task.done()
+                self.emit("ai_report_started", stage, 86, {
+                    "waiting_for_index": waiting,
+                    "max_wait_seconds": config.AI_REPORT_INDEX_WAIT_SECONDS,
+                })
+                if waiting:
+                    try:
+                        await asyncio.wait_for(asyncio.shield(index_task),
+                                               timeout=max(0, config.AI_REPORT_INDEX_WAIT_SECONDS))
+                    except asyncio.TimeoutError:
+                        pass  # use the partial index
+                    except Exception:
+                        pass  # the index task reports its own failure; ground on chunks alone
+                a = self.analyzer
+                grounding = await self._in_thread(lambda: build_report_grounding(
+                    self.chunks, self.vector_index, self.results.get("entry_points"),
+                    self.results.get("key_files"), a.found_routes, self.results.get("call_graph"),
+                    a.files, config.AI_REPORT_CODE_CHARS, self.results.get("frameworks"),
+                    self.results.get("databases")))
+            report = await AIAnalyzer(report_input, grounding).generate_report()
         except Exception as e:
-            self.warn("AI Report", f"AI report failed: {e}")
-            report = {"error": str(e)}
+            print(f"[{self.repo_id}] AI report failed: {e!r}")
+            self.warn(stage, "AI report failed.")
+            report = {"error": "Failed to generate AI report."}
+        finally:
+            self.chunks = []  # the index keeps what it embedded; drop the rest
         # A failed report is not cached: a later run of the same commit tries again.
         if not (isinstance(report, dict) and report.get("error")):
             self.results["ai_report"] = report
-        self.emit("ai_report_ready", "AI Report", 92, report)
+        self.emit("ai_report_ready", stage, 92, report)
 
     # ----------------------------------------------- concurrent: vector index
     def _chunk_files(self) -> List[CodeChunk]:
-        """Chunks of primary code. Tests, generated and vendored files are skipped (they slow
-        indexing down and crowd out the product's own code) unless nothing else is left."""
+        """Chunks of primary code plus docs/config files. Test, generated and vendored source
+        files are skipped (they slow indexing down and crowd out the product's own code) unless
+        no other code is left."""
         chunker = CodeChunker()
-        primary: List[CodeChunk] = []
+        chunks: List[CodeChunk] = []
         other: List[Tuple[str, dict]] = []
         for rel, meta in self.analyzer.files.items():
             if meta.get("skipped"):
@@ -466,21 +671,29 @@ class StreamingPipeline:
                 other.append((rel, meta))
                 continue
             content = self.analyzer._file_contents.get(rel) or meta.get("content", "")
-            primary.extend(chunker.chunk_file(rel, content, meta.get("language", ""), meta.get("symbols")))
-        self.vector_index.skipped_files = len(other) if primary else 0
-        if primary:
-            return primary
-        for rel, meta in other:
-            content = self.analyzer._file_contents.get(rel) or meta.get("content", "")
-            primary.extend(chunker.chunk_file(rel, content, meta.get("language", ""), meta.get("symbols")))
-        return primary
+            chunks.extend(chunker.chunk_file(rel, content, meta.get("language", ""), meta.get("symbols")))
+        self.vector_index.skipped_files = len(other) if chunks else 0
+        if not chunks:
+            for rel, meta in other:
+                content = self.analyzer._file_contents.get(rel) or meta.get("content", "")
+                chunks.extend(chunker.chunk_file(rel, content, meta.get("language", ""), meta.get("symbols")))
+        # README, docs/, Dockerfile, compose, CI, .env.example, Makefile (tagged docs/config)
+        chunks.extend(collect_doc_chunks(str(self.repo_path), self.analyzer._keep_dir))
+        return chunks
 
     async def _build_search_index(self, chunks: Optional[List[CodeChunk]] = None) -> None:
         stage = "Indexing"
         index = self.vector_index
-        if chunks is None:
-            chunks = await self._in_thread(self._chunk_files)
-        self._chunks = chunks
+        try:
+            if chunks is None:
+                chunks = await self._in_thread(self._chunk_files)
+            # Chunked even without vector search: the AI report quotes entry points and key files.
+            self.chunks = chunks
+            if get_cache() is not None:
+                self._cache_chunks = chunks
+        finally:
+            self._chunks_ready.set()
+
         if not config.VECTOR_SEARCH_ENABLED:
             index.status = "unavailable"
             self.emit("search_index_ready", stage, None, index.info())
@@ -492,6 +705,8 @@ class StreamingPipeline:
         last = [0.0]
 
         def _progress(done: int, total: int):
+            if self.cancelled:
+                raise PipelineCancelled()   # stops the embedding loop after this batch
             now = time.time()
             if now - last[0] >= 0.5 or done >= total:
                 last[0] = now
@@ -507,16 +722,32 @@ class StreamingPipeline:
 
     # ------------------------------------------------------------- analysis cache
     def _ls_remote_head(self) -> Optional[str]:
-        """Current commit of the default branch, without cloning (None when unknown)."""
+        """Current commit of the default branch, without cloning (None when unknown).
+        Killed like a clone when the pipeline is cancelled."""
+        if self.cancelled:
+            raise PipelineCancelled()
         try:
-            out = subprocess.run(
-                ["git", "ls-remote", self.repo_url, "HEAD"], capture_output=True, text=True,
-                timeout=config.LS_REMOTE_TIMEOUT_SECONDS,
-                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            proc = subprocess.Popen(
+                ["git", "ls-remote", "--", self.repo_url, "HEAD"], stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, start_new_session=True,
             )
         except (OSError, subprocess.SubprocessError):
             return None
-        m = re.match(r"([0-9a-f]{40})\s+HEAD$", out.stdout.strip(), re.M) if out.returncode == 0 else None
+        self._clone_proc = proc
+        if self.cancelled:   # cancel() ran before the process handle was published
+            _kill_tree(proc)
+        try:
+            stdout, _ = proc.communicate(timeout=max(1, config.LS_REMOTE_TIMEOUT_SECONDS))
+        except subprocess.TimeoutExpired:
+            _kill_tree(proc)
+            proc.communicate()
+            return None
+        finally:
+            self._clone_proc = None
+        if self.cancelled:
+            raise PipelineCancelled()
+        m = re.match(r"([0-9a-f]{40})\s+HEAD$", (stdout or "").strip(), re.M) if proc.returncode == 0 else None
         return m.group(1) if m else None
 
     async def _load_cached(self) -> Optional[Dict[str, Any]]:
@@ -545,26 +776,42 @@ class StreamingPipeline:
         self.from_cache = True
         self.repo_meta.update(payload.get("repo_meta") or {})
         self.analyzer.files = payload.get("files") or {}
+        self.analyzer.found_routes = payload.get("found_routes") or []
         self.results = payload.get("results") or {}
         for event, stage, progress, data in payload.get("events") or []:
             if event == "warning":
                 self.warnings.append(data.get("message", ""))
             self.emit(event, stage, progress, data)
-        store = None
-        if "ai_report" in self.results:
-            self.emit("ai_report_ready", "AI Report", 92, self.results["ai_report"])
-        else:
-            await self._ai_report()
-            if "ai_report" in self.results:
-                store = self._store_ai_report
+
+        index_task: Optional[asyncio.Task] = None
         if self._live is not None and self._live.index.status == "ready":
             self.vector_index = self._live.index
+            # Only needed when the report is rewritten; the shared index holds the chunks.
+            self.chunks = list(self.vector_index._data[0])
+            self._chunks_ready.set()
             self.emit("search_index_ready", "Indexing", None, self.vector_index.info())
-            return store
-        chunks = [CodeChunk(**c) for c in payload.get("chunks") or []]
-        self.vector_index.skipped_files = payload.get("index_skipped_files", 0)
-        await self._build_search_index(chunks)
-        self._share(payload)
+        else:
+            chunks = [CodeChunk(**c) for c in payload.get("chunks") or []]
+            self.vector_index.skipped_files = payload.get("index_skipped_files", 0)
+            index_task = asyncio.create_task(self._build_search_index(chunks))
+
+        store = None
+        try:
+            if "ai_report" in self.results:
+                self.emit("ai_report_ready", "AI Report", 92, self.results["ai_report"])
+            else:  # the stored run's report failed: try again
+                await self._generate_ai_report(self._report_input(), index_task)
+                if "ai_report" in self.results:
+                    store = self._store_ai_report
+            if index_task:
+                await index_task
+        except BaseException:
+            if index_task and not index_task.done():
+                index_task.cancel()
+            raise
+        self.chunks = []
+        if index_task:
+            self._share(payload)
         return store
 
     def _share(self, payload: Dict[str, Any]) -> None:
@@ -587,11 +834,11 @@ class StreamingPipeline:
             "commit": self.commit_sha,
             "repo_meta": self.repo_meta,
             # The report is replayed from results["ai_report"], or regenerated when missing.
-            "events": [e for e in self._replayable
-                       if e[0] != "ai_report_ready" and not (e[0] == "warning" and e[1] == "AI Report")],
+            "events": [e for e in self._replayable if e[1] != "AI Report"],
             "results": self.results,
             "files": self.analyzer.files,
-            "chunks": [c.to_dict() for c in self._chunks],
+            "found_routes": self.analyzer.found_routes,   # the AI report's grounding needs them
+            "chunks": [c.to_dict() for c in self._cache_chunks],
             "index_skipped_files": self.vector_index.skipped_files,
         }
         cache.put_analysis(analysis_key(self.repo_url, self.commit_sha), self.repo_url, self.commit_sha, payload)

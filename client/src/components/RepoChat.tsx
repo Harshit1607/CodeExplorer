@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect, Fragment, ReactNode } from 'react';
 import axios from 'axios';
+import { sourceLink } from '../lib/github';
 
 interface ChatSource {
   file: string;
@@ -7,6 +8,7 @@ interface ChatSource {
   end_line: number;
   symbol?: string | null;
   reason: string;
+  tag?: 'code' | 'docs' | 'config';
 }
 
 interface Message {
@@ -30,13 +32,6 @@ function slimAnalysis(a: any) {
     quickstart: a.quickstart,
     complexity: { fileList: a.complexity?.fileList || [] },
   };
-}
-
-function sourceLink(repoMeta: any, s: ChatSource): string | null {
-  const url: string | undefined = repoMeta?.url;
-  if (!url || !url.startsWith('https://github.com/')) return null;
-  const branch = repoMeta?.default_branch || 'HEAD';
-  return `${url.replace(/\.git$/, '').replace(/\/$/, '')}/blob/${branch}/${s.file}#L${s.start_line}-L${s.end_line}`;
 }
 
 /** Inline `code` and **bold**. */
@@ -139,6 +134,12 @@ export default function RepoChat({ analysisData }: RepoChatProps) {
           type: 'auth',
           canRetry: false,
         };
+      case 413:
+        return {
+          message: 'Your analysis session has expired. Re-run the analysis to keep chatting.',
+          type: 'generic',
+          canRetry: false,
+        };
       case 503:
         return {
           message: 'AI service is temporarily unavailable. Please try again later.',
@@ -181,12 +182,21 @@ export default function RepoChat({ analysisData }: RepoChatProps) {
 
     try {
       const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
-      const response = await axios.post(`${API_BASE_URL}/api/chat`, {
+      const sessionId = analysisData?.sessionId;
+      const send = (withData: boolean) => axios.post(`${API_BASE_URL}/api/chat`, {
         question: userMessage,
-        session_id: analysisData?.sessionId,
-        analysis_data: slimAnalysis(analysisData),
+        session_id: sessionId,
+        analysis_data: withData ? slimAnalysis(analysisData) : undefined,
         chat_history: messages.map(({ role, content }) => ({ role, content })),
       });
+      // The server uses its own session data; only resend the analysis once it has expired.
+      let response;
+      try {
+        response = await send(!sessionId);
+      } catch (err: any) {
+        if (!sessionId || err.response?.status !== 404) throw err;
+        response = await send(true);
+      }
 
       setMessages(prev => [...prev, {
         role: 'assistant',
@@ -203,8 +213,9 @@ export default function RepoChat({ analysisData }: RepoChatProps) {
         setRetryCountdown(errorInfo.retryAfter);
       }
 
-      // Remove the user message if we failed
+      // Take the question out of the history and put it back in the input box, so it can be resent.
       setMessages(prev => prev.slice(0, -1));
+      setInput(prev => (prev.trim() ? prev : userMessage));
     } finally {
       setIsLoading(false);
       inputRef.current?.focus();
@@ -216,6 +227,7 @@ export default function RepoChat({ analysisData }: RepoChatProps) {
     "Explain how the main entry point works",
     "How does the authentication flow work?",
     "Show me the key functions and explain what they do",
+    "How do I run this locally and deploy it?",
   ];
 
   return (
@@ -282,14 +294,14 @@ export default function RepoChat({ analysisData }: RepoChatProps) {
                     </p>
                     <div className="flex flex-wrap gap-1.5">
                       {msg.sources.map((s, i) => {
-                        const href = sourceLink(analysisData?.repoMeta, s);
-                        const label = `${s.file.split('/').pop()}:${s.start_line}-${s.end_line}`;
+                        const href = sourceLink(analysisData?.repoMeta, s.file, s.start_line, s.end_line);
+                        const label = `${s.tag === 'docs' || s.tag === 'config' ? '📘 ' : ''}${s.file.split('/').pop()}:${s.start_line}-${s.end_line}`;
                         const title = `${s.file}${s.symbol ? ` · ${s.symbol}` : ''} (${s.reason})`;
                         const cls = 'px-2 py-0.5 text-[11px] font-mono rounded-full bg-[var(--bg-secondary)] border border-[var(--border-color)] text-[var(--text-secondary)]';
                         return href ? (
                           <a key={i} href={href} target="_blank" rel="noreferrer" title={title}
                              className={`${cls} hover:text-primary-600 dark:hover:text-primary-400 hover:border-primary-400`}>
-                            {s.symbol ? `${s.symbol.split('.').pop()} · ` : ''}{label}
+                            {s.symbol && (s.tag ?? 'code') === 'code' ? `${s.symbol.split('.').pop()} · ` : ''}{label}
                           </a>
                         ) : (
                           <span key={i} title={title} className={cls}>{label}</span>

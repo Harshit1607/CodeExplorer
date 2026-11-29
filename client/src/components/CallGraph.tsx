@@ -14,7 +14,10 @@ export interface CallGraphBrief {
   language: string;
   calls_count: number;
   called_by_count: number;
-  is_test: boolean;
+  /** primary | test | example | docs | generated (where the function lives) */
+  category: string;
+  /** In tests, examples or docs: hidden by default */
+  secondary: boolean;
 }
 
 /** A function in a fetched neighbourhood: edges limited to the other returned functions. */
@@ -34,7 +37,10 @@ export interface CallGraphSummary {
   total_functions: number;
   connected_functions: number;
   total_calls: number;
-  test_functions: number;
+  /** Functions in tests, examples and docs */
+  secondary_functions: number;
+  /** False when everything is secondary (nothing is hidden then) */
+  hides_secondary: boolean;
   most_called: CallGraphBrief | null;
 }
 
@@ -95,7 +101,12 @@ export default function CallGraph({ sessionId, summary, isStreaming }: CallGraph
   const [graphDepth, setGraphDepth] = useState(2);
   const [groupByFile, setGroupByFile] = useState(true);
   const [fullStackMode, setFullStackMode] = useState(true);
-  const [includeTests, setIncludeTests] = useState(false);
+  // Tests, examples and docs are hidden by default: they otherwise dominate
+  // the function list and the callers of the product's own functions.
+  const [hideSecondary, setHideSecondary] = useState(true);
+  const includeSecondary = !hideSecondary;
+  // Nothing is hidden when the whole repository is tests/examples/docs (the server decides).
+  const hidingSecondary = hideSecondary && !!summary?.hides_secondary;
   const [sortBy, setSortBy] = useState<'file' | 'called'>('file');
   const svgRef = useRef<SVGSVGElement>(null);
 
@@ -124,7 +135,7 @@ export default function CallGraph({ sessionId, summary, isStreaming }: CallGraph
     setListLoading(true);
     try {
       const { data } = await axios.get(`${API_BASE_URL}/api/callgraph/${sessionId}/functions`, {
-        params: { q: debouncedQuery, include_tests: includeTests, sort: sortBy, offset, limit: PAGE_SIZE },
+        params: { q: debouncedQuery, include_secondary: includeSecondary, sort: sortBy, offset, limit: PAGE_SIZE },
       });
       if (request !== listRequest.current) return; // a newer search replaced this one
       remember(data.items);
@@ -139,7 +150,7 @@ export default function CallGraph({ sessionId, summary, isStreaming }: CallGraph
         setListLoading(false);
       }
     }
-  }, [sessionId, debouncedQuery, includeTests, sortBy]);
+  }, [sessionId, debouncedQuery, includeSecondary, sortBy]);
 
   useEffect(() => {
     if (ready) fetchPage(0);
@@ -180,7 +191,7 @@ export default function CallGraph({ sessionId, summary, isStreaming }: CallGraph
     const params = new URLSearchParams();
     pinnedKey.split('\n').forEach(id => params.append('ids', id));
     params.set('depth', String(graphDepth));
-    params.set('include_tests', String(includeTests));
+    params.set('include_secondary', String(includeSecondary));
     params.set('max_nodes', String(GRAPH_MAX_NODES));
     axios.get(`${API_BASE_URL}/api/callgraph/${sessionId}/neighbourhood`, { params })
       .then(({ data }) => {
@@ -191,7 +202,7 @@ export default function CallGraph({ sessionId, summary, isStreaming }: CallGraph
       })
       .catch(err => { if (!cancelled) setError(errorMessage(err)); });
     return () => { cancelled = true; };
-  }, [sessionId, pinnedKey, graphDepth, includeTests]);
+  }, [sessionId, pinnedKey, graphDepth, includeSecondary]);
 
   // ---- List view: one function with all its callers and callees
   const [nodeDetail, setNodeDetail] = useState<NodeDetail | null>(null);
@@ -199,7 +210,7 @@ export default function CallGraph({ sessionId, summary, isStreaming }: CallGraph
     if (!sessionId || !selectedFunction || displayMode !== 'list') return;
     let cancelled = false;
     axios.get(`${API_BASE_URL}/api/callgraph/${sessionId}/node`, {
-      params: { id: selectedFunction, include_tests: includeTests },
+      params: { id: selectedFunction, include_secondary: includeSecondary },
     })
       .then(({ data }) => {
         if (cancelled) return;
@@ -208,7 +219,7 @@ export default function CallGraph({ sessionId, summary, isStreaming }: CallGraph
       })
       .catch(err => { if (!cancelled) setError(errorMessage(err)); });
     return () => { cancelled = true; };
-  }, [sessionId, selectedFunction, displayMode, includeTests]);
+  }, [sessionId, selectedFunction, displayMode, includeSecondary]);
 
   // Handle function selection from sidebar
   const handleFunctionSelect = useCallback((funcId: string) => {
@@ -324,8 +335,8 @@ export default function CallGraph({ sessionId, summary, isStreaming }: CallGraph
           <span className="text-xs font-medium text-slate-900 dark:text-white truncate flex-1">
             {info.name}
           </span>
-          {info.is_test && (
-            <span className="text-[9px] px-1 bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300 rounded">test</span>
+          {info.secondary && (
+            <span className="text-[9px] px-1 bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300 rounded">{info.category}</span>
           )}
         </div>
         <div className="flex items-center gap-2 mt-0.5 ml-6">
@@ -349,10 +360,10 @@ export default function CallGraph({ sessionId, summary, isStreaming }: CallGraph
     );
   };
 
-  // "12 of 2,572" when hidden tests (or the server's cap) leave some out of the list.
+  // "12 of 2,572" when hidden tests/examples/docs (or the server's cap) leave some out of the list.
   const edgeCount = (shown: CallGraphBrief[] | undefined, total: number) =>
     shown && shown.length !== total
-      ? `${shown.length.toLocaleString()} of ${total.toLocaleString()}${includeTests ? '' : ', tests hidden'}`
+      ? `${shown.length.toLocaleString()} of ${total.toLocaleString()}${hidingSecondary ? ', tests/examples/docs hidden' : ''}`
       : total.toLocaleString();
 
   const renderEdgeList = (edges: CallGraphBrief[] | undefined, emptyText: string) => {
@@ -970,15 +981,20 @@ export default function CallGraph({ sessionId, summary, isStreaming }: CallGraph
                   Group by file
                 </label>
               )}
-              <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400" title="Test files are hidden from the list and the graph unless this is on">
-                <input
-                  type="checkbox"
-                  checked={includeTests}
-                  onChange={(e) => setIncludeTests(e.target.checked)}
-                  className="rounded"
-                />
-                Show tests{summary?.test_functions ? ` (${summary.test_functions.toLocaleString()})` : ''}
-              </label>
+              {summary?.hides_secondary && (
+                <label
+                  className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400"
+                  title="Functions in tests, examples and docs"
+                >
+                  <input
+                    type="checkbox"
+                    checked={hideSecondary}
+                    onChange={(e) => setHideSecondary(e.target.checked)}
+                    className="rounded"
+                  />
+                  Hide tests, examples &amp; docs ({summary.secondary_functions.toLocaleString()})
+                </label>
+              )}
             </div>
 
             <VirtualList

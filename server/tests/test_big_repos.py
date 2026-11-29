@@ -16,7 +16,7 @@ from app.services.analysis_cache import AnalysisCache, analysis_key, embedding_k
 from app.services.call_graph_query import CallGraphQuery
 from app.services.code_analyzer import CodeAnalyzer
 from app.services.code_chunker import CodeChunk
-from app.services.path_filters import is_test_path, non_primary_reason
+from app.services.path_filters import non_primary_reason
 from app.services.vector_index import Embedder, VectorIndex
 
 
@@ -37,8 +37,11 @@ from app.services.vector_index import Embedder, VectorIndex
     ("blog/migrations/0001_initial.py", "generated"),
     ("vendor/github.com/x/y.go", "vendored"),
     ("libs/third_party/zlib/inflate.c", "vendored"),
+    ("django/test/client.py", "test"),  # the shared classifier's call: any `test/` directory
+    ("docs/conf.py", None),  # docs and examples are indexed (ranked after product code)
+    ("examples/basic/app.py", None),
     # primary code, including names that merely contain "test"
-    ("django/test/client.py", None),
+    ("pkg/testing_utils/client.py", None),
     ("src/_pytest/python.py", None),
     ("src/contest/scoring.py", None),
     ("app/latest.py", None),
@@ -66,7 +69,7 @@ def _graph():
 def test_summary_counts_and_most_called_skips_tests():
     s = CallGraphQuery(_graph()).summary()
     assert s["total_functions"] == 5
-    assert s["test_functions"] == 1
+    assert s["secondary_functions"] == 1 and s["hides_secondary"]
     assert s["total_calls"] == 4
     assert s["most_called"]["id"] == "app/util.py::helper"
     assert s["most_called"]["called_by_count"] == 2
@@ -76,8 +79,8 @@ def test_functions_hide_tests_by_default_and_page():
     q = CallGraphQuery(_graph())
     page = q.functions()
     assert page["total"] == 4
-    assert all(not f["is_test"] for f in page["items"])
-    assert q.functions(include_tests=True)["total"] == 5
+    assert all(not f["secondary"] and f["category"] == "primary" for f in page["items"])
+    assert q.functions(include_secondary=True)["total"] == 5
     assert [f["name"] for f in q.functions(limit=2, offset=2)["items"]] == ["helper", "leaf"]
     assert [f["name"] for f in q.functions(file="app/util.py")["items"]] == ["helper", "leaf"]
     assert q.functions(q="SAV")["items"][0]["id"] == "app/db.py::save"
@@ -91,7 +94,7 @@ def test_neighbourhood_depth_tests_and_cap():
     # edges only point at returned nodes; counts keep the real totals
     assert one["nodes"]["app/core.py::run"]["calls"] == ["app/util.py::helper"]
     assert one["nodes"]["app/core.py::run"]["calls_count"] == 2
-    with_tests = q.neighbourhood(["app/util.py::helper"], depth=1, include_tests=True)
+    with_tests = q.neighbourhood(["app/util.py::helper"], depth=1, include_secondary=True)
     assert "tests/test_core.py::test_run" in with_tests["nodes"]
     two = q.neighbourhood(["app/util.py::helper"], depth=2)
     assert "app/db.py::save" not in two["nodes"]  # a callee of a caller is not in the chain
@@ -101,9 +104,26 @@ def test_neighbourhood_depth_tests_and_cap():
 
 
 def test_node_lists_callers_with_names():
-    node = CallGraphQuery(_graph()).node("app/util.py::helper", include_tests=False)
+    node = CallGraphQuery(_graph()).node("app/util.py::helper", include_secondary=False)
     assert [c["name"] for c in node["calls"]] == ["leaf"]
     assert [c["name"] for c in node["called_by"]] == ["run"]
+
+
+def test_node_category_decides_what_is_hidden():
+    g = _graph()
+    g["app/db.py::save"]["category"] = "example"     # categories come from the analyzer
+    g["app/util.py::leaf"]["category"] = "generated"  # generated clients stay visible
+    q = CallGraphQuery(g)
+    ids = {f["id"] for f in q.functions()["items"]}
+    assert "app/db.py::save" not in ids and "app/util.py::leaf" in ids
+    assert q.summary()["secondary_functions"] == 2
+
+
+def test_nothing_is_hidden_when_everything_is_secondary():
+    g = {k: v for k, v in _graph().items() if k.startswith("tests/")}
+    q = CallGraphQuery(g)
+    assert not q.summary()["hides_secondary"]
+    assert q.functions()["total"] == 1
 
 
 # --------------------------------------------------------------------------- analysis cache
@@ -241,8 +261,8 @@ def test_pipeline_streams_summary_and_replays_from_cache(local_repo, tmp_path, m
     cg = next(e for e in events if e["event"] == "call_graph")["data"]
     # a summary only, not the graph
     assert set(cg) == {"available", "total_functions", "connected_functions", "total_calls",
-                       "test_functions", "most_called"}
-    assert cg["total_functions"] == 3 and cg["test_functions"] == 1
+                       "secondary_functions", "hides_secondary", "most_called"}
+    assert cg["total_functions"] == 3 and cg["secondary_functions"] == 1
     assert sum(1 for e in events if e["event"] == "clone_progress") == 1  # coalesced
     assert first.call_graph_query().node("src/core.py::run")["calls"][0]["id"] == "src/util.py::helper"
 
@@ -301,7 +321,7 @@ def test_ai_report_regenerated_on_replay_reaches_later_sessions(local_repo, tmp_
     llm_calls = []
 
     class FakeAI:
-        def __init__(self, context):
+        def __init__(self, context, grounding=None):
             pass
 
         async def generate_report(self):
@@ -316,7 +336,7 @@ def test_ai_report_regenerated_on_replay_reaches_later_sessions(local_repo, tmp_
 
     first = streaming_pipeline.StreamingPipeline(str(local_repo))
     asyncio.run(first.run())
-    assert reports(first) == [{"error": "rate limited"}]
+    assert reports(first) == [{"error": "Failed to generate AI report."}]
 
     second = streaming_pipeline.StreamingPipeline(str(local_repo))  # replays and regenerates
     asyncio.run(second.run())
