@@ -121,11 +121,11 @@ Frontend (React + Vite) communicates with Backend (FastAPI) over HTTP APIs.
 
 ### Repository Input
 - GitHub URL validation (regex-based)
-- Example repository suggestions (React, Next.js)
+- Example repository suggestions (React, Flask)
 - Loading state and error handling
 
 ### Dashboard (Tabbed Interface — 13 Tabs)
-1. **AI Report** — Architecture overview written from retrieved code excerpts (Stage 4); the headline states what it was written from (excerpt count, roles, partial index), verified `path:line` citations link to GitHub, unverifiable ones are dotted, and the excerpts are listed as source chips
+1. **AI Insights** (AI Report) — Architecture overview written from retrieved code excerpts (Stage 4); the headline states what it was written from (excerpt count, roles, partial index), verified `path:line` citations link to GitHub, unverifiable ones are dotted, and the excerpts are listed as source chips
 2. **Quick Start** — Auto-generated setup and installation guide with language/framework detection, package manager suggestions, install/run commands, Docker/Makefile support, and entry point listing
 3. **Chat** — Retrieval-augmented chat with per-answer source chips (GitHub deep links to exact lines), code-block rendering, index status, suggested questions, chat history, rate-limit handling, and retry functionality
 4. **Search** — Hybrid vector + keyword code search with index build status, mode toggle (hybrid/semantic/keyword), type filtering, expandable code snippets with line numbers, and GitHub deep links
@@ -136,7 +136,7 @@ Frontend (React + Vite) communicates with Backend (FastAPI) over HTTP APIs.
 9. **File Structure** — Interactive file tree display (available immediately after scan)
 10. **Languages** — Language distribution visualization
 11. **Dependencies** — Project dependency listing (npm, pip, cargo, go modules)
-12. **File Dependencies** — Interactive D3.js graph of file import/export relationships (virtualized file list, tests/examples/docs hidden by default, graph capped at 300 files)
+12. **File Graph** (file dependencies) — Interactive D3.js graph of file import/export relationships (virtualized file list, tests/examples/docs hidden by default, graph capped at 300 files)
 13. **Key Files** — Highlights important files (README, LICENSE, Dockerfile, etc.)
 
 ### Real-time Progress

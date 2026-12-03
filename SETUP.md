@@ -14,7 +14,7 @@ Complete setup instructions for running CodeExplorer locally.
 ### Step 1: Clone the Repository
 
 ```bash
-git clone https://github.com/yourusername/CodeExplorer.git
+git clone https://github.com/Harshit1607/CodeExplorer.git
 cd CodeExplorer
 ```
 
@@ -69,7 +69,7 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-This runs one sample project per language (Python, TypeScript, Java, Rust, C++) through the analyzer. Expected: `6 passed`.
+This runs the `server/tests/` suite: one sample project per language (Python, TypeScript, Java, Rust, C++) through the analyzer, plus analysis-quality, big-repo, docs-indexing, AI-report grounding, URL and security tests. Expect every test to pass (`N passed`).
 
 ### Step 3: Frontend Setup
 
