@@ -160,7 +160,7 @@ For the client, `npm run lint` runs ESLint and `npm run build` type-checks and b
 
 ## Deployment
 
-The live demo serves the client from Vercel, and its `VITE_API_URL` points at a separately hosted FastAPI backend (Render). To deploy your own:
+The [live demo](https://code-explorer-rouge.vercel.app) serves the client from Vercel, and its `VITE_API_URL` points at a separately deployed FastAPI backend. To deploy your own:
 
 - **Client:** build `client/` with `npm run build` and serve `client/dist/` from any static host (e.g. Vercel with `client` as the root directory). Set `VITE_API_URL` to the backend URL at build time.
 - **Server:** run `uvicorn app.main:app --host 0.0.0.0 --port 8000` with **a single worker**: sessions, vector indexes and rate limits live in process memory. The host needs `git` installed. Set:
