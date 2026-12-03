@@ -1,161 +1,144 @@
 # CodeExplorer
 
-CodeExplorer is a repository-grounded codebase intelligence tool that helps developers understand unfamiliar GitHub repositories faster.  
-It analyzes a public repository and provides architecture-level insights, dependency relationships, and onboarding documentation using only the repository itself as the source of truth.
+**Understand an unfamiliar GitHub repository in minutes.** CodeExplorer analyzes a public GitHub repository and turns it into an interactive dashboard: dependency and call graphs, a layered architecture view, ready-to-run Quick Start commands, an AI architecture report, and a chat that answers questions from the repository's own code, with citations you can check.
+
+**Live demo:** <https://code-explorer-rouge.vercel.app>
+
+The repository is the only source of truth. Static analysis comes from real parsers (tree-sitter) and the project's manifests. The AI features get code retrieved from the repository, and every answer links back to the files and lines it used.
 
 ---
 
-## 🚀 What Problem Does It Solve?
+## Features
 
-Developers often struggle to understand large or unfamiliar codebases when onboarding to a new project or exploring open-source repositories. Existing tools either show raw folder structures or rely on AI explanations that may hallucinate.
+### Analysis and visualizations
+- **Streaming analysis.** Results stream to the browser over Server-Sent Events (SSE), and each tab fills in as its stage finishes. A progress bar and activity log show the clone, scan, analysis and indexing as they happen.
+- **Multi-language parsing.** tree-sitter parsers for **Python, JavaScript/TypeScript, Java, Rust and C/C++** extract exact functions, classes, imports and call sites. Go, Ruby, PHP, C#, Swift, Kotlin, Scala, Vue and Svelte get basic regex analysis.
+- **Call graph.** Function-to-function edges come from parsed call sites. Nodes are class-qualified (`file::Class.method`), so same-named methods stay separate, and calls only resolve within the same language family. The graph also traces frontend `fetch`/`axios`/generated-SDK calls to backend routes (Express, FastAPI, Flask, Django, Spring, Actix, Rocket, Axum) and marks real database queries.
+- **File dependency graph.** Imports are resolved per language: tsconfig `paths`, JS workspaces, Java packages, Rust `mod`/`use` and Cargo workspaces, and C/C++ `#include`. Circular dependencies are detected.
+- **Layered architecture diagram.** Sub-projects (e.g. `backend/` and `frontend/`) are split into components, about 20 boxes at most, placed in layers and labelled with the frameworks each one uses.
+- **Dependencies by ecosystem.** Reads pip / Poetry / uv / PDM / Pipfile, npm, Maven, Gradle, Cargo, CMake / Conan / vcpkg / Meson and Go modules, and detects frameworks and databases from runtime dependencies.
+- **Quick Start.** Install / build / run / test commands for each project in the repo, picked from its lockfiles and wrappers (`uv`, `poetry`, `pnpm`, `bun`, `./mvnw`, `./gradlew`, `cargo`, CMake, …). Workspace members get their own card.
+- **Overview, file tree, treemap, language breakdown, complexity ranking, key files and entry points**, plus a global search (Ctrl+K) across files, functions and classes.
+- **Tests, examples, docs and generated code are separated from product code.** A shared path classifier keeps them from driving framework detection, key files, the architecture view or the AI report. The graphs hide them by default, with a toggle to show them.
 
-CodeExplorer solves this by:
-- Automatically analyzing repository structure
-- Identifying key files and entry points
-- Visualizing dependencies
-- Answering questions strictly from repository-derived context
+### AI features (Groq)
+- **AI architecture report** ("AI Insights" tab). It is written from retrieved code excerpts (entry points, key modules, routes, models, setup docs) plus repository metadata. Its `path:line` citations are checked against those excerpts, and only verified ones are linked to GitHub.
+- **Repository chat (RAG).** Ask about the code, or how to set up, test and deploy the project. README, `docs/`, Dockerfile, compose files, CI workflows and Makefiles are indexed next to the code. Answers cite the exact files and line ranges they came from.
+- **Semantic search.** Hybrid vector + keyword search over code, docs and config. Embeddings run locally with fastembed, so search needs no API key.
 
----
+### Big repositories
+- **Call graph served on demand.** The stream carries only a call-graph summary. The UI fetches paged function lists and bounded neighbourhoods from `/api/callgraph/...`, and long lists are virtualized, so large repositories stay responsive in the browser.
+- **Analysis cache keyed by `owner/repo@commit`.** Finished analyses and chunk embeddings are stored in SQLite on disk. Re-analyzing an unchanged commit skips the clone, parsing and embedding, and a new commit only re-embeds the chunks that changed.
+- **Leaner indexing.** Tests, generated files (e.g. `*.gen.ts`, `*_pb2.py`, `migrations/`, minified bundles) and vendored code stay out of the search index. Minified files and files over 1.5 MB are counted but not parsed.
 
-## ✨ Key Features
-
-- ⚡ **Streaming Analysis Pipeline**: Real-time progress updates via Server-Sent Events (SSE)
-- 🚀 **Concurrent Processing**: Multi-threaded static analysis for high-speed scanning
-- 🌐 **Multi-language Parsing**: Real parsers (tree-sitter) for **Python, JavaScript/TypeScript, Java, Rust and C/C++**: exact functions, classes, imports and call sites. Basic regex support for Go, Ruby, PHP, C#, Swift, Kotlin, Scala, Vue and Svelte
-- 📊 **Repository Analysis**: Analyze any public GitHub repository with one click
-- 📁 **File Structure Visualization**: Interactive file tree and treemap views
-- 💻 **Language Breakdown**: Pie charts and bar graphs showing code distribution
-- 🔗 **Dependency Graph**: Interactive force-directed graph of file imports, resolved per language (tsconfig paths, Java packages, Cargo workspaces, `#include`, …)
-- 📦 **Dependency Extraction**: pip / Poetry / uv / Pipfile, npm, Maven, Gradle, Cargo, CMake, Conan, vcpkg, Meson, Go modules
-- 🌳 **Call Graph**: Function-to-function relationship mapping from real call sites
-- 🛠️ **Quick Start Guide**: Ready-to-run install / build / run / test commands for each project in the repo, picked from its lockfiles and wrappers (`uv`, `poetry`, `pnpm`, `./mvnw`, `./gradlew`, `cargo`, CMake…)
-- 🔍 **Semantic Search**: Hybrid vector + keyword search over code, docs and config files (local embeddings, no API key)
-- 💬 **Repository Chat (RAG)**: Ask questions about the code, or how to set up, test and deploy it (README, docs/, Dockerfile, compose, CI and Makefile are indexed too); answers cite the exact files and lines they come from
-- ✨ **AI Architecture Report**: Written from retrieved code excerpts (entry points, key modules, routes, models, setup docs) plus repository metadata; its `path:line` citations are checked against those excerpts and link to the excerpt lines they point into
-- ⭐ **Key Files Detection**: Automatic identification of entry points and important files
-- 🛡️ **Rate Limiting**: Per-client limits and a cap on concurrent analyses
-- 🎨 **Modern Dashboard**: Clean, responsive UI with dark mode support
+### Safe to host
+- Per-client rate limits, a cap on concurrent analyses, a repository size cap, a clone timeout, a request body limit and a CORS allow-list. Analyses nobody is watching any more are cancelled. See [docs/TechSpecs.md §9](docs/TechSpecs.md#9-rate-limiting--abuse-protection).
 
 ---
 
-## 🧠 Design Philosophy
+## How it works
 
-- **Repo-only context**: chat and the AI report are given retrieved repository code and asked to cite it; citations are links you can check
-- **Deterministic output**: the same repo gives the same results
-- **No authentication**: focused on core functionality
-- **Free & open-source stack**
+```
+ Browser (React + Vite)                         Server (FastAPI)
+ ┌──────────────────────────┐   SSE stream    ┌───────────────────────────────────────────────┐
+ │ RepositoryInput          │ ◄────────────── │ GET /api/analyze/stream                        │
+ │ useAnalysis (EventSource)│                 │   streaming_pipeline.py                        │
+ │ 13 result tabs           │                 │   1. git ls-remote → analysis cache hit?       │
+ │                          │   JSON APIs     │   2. GitHub metadata, shallow git clone        │
+ │ CallGraph ───────────────┼───────────────► │   3. parallel scan (tree-sitter / regex)       │
+ │ Chat / Search ───────────┼───────────────► │   4. deep analysis: imports, call graph,       │
+ └──────────────────────────┘                 │      architecture, manifests, Quick Start      │
+                                              │   5. AI report (Groq), grounded in retrieved   │
+                                              │      code                                      │
+                                              │   ‖  search index (fastembed) builds alongside │
+                                              │ /api/callgraph · /api/chat · /api/search       │
+                                              │ SQLite analysis cache (server/.cache/analysis) │
+                                              └───────────────────────────────────────────────┘
+```
 
----
+1. The client opens an SSE connection to `GET /api/analyze/stream?repo=<github url>`. The URL is normalized to `https://github.com/<owner>/<repo>`.
+2. The server looks up the current commit with `git ls-remote`. If `owner/repo@commit` is cached, the stored results are replayed and the search index is rebuilt from cached embeddings.
+3. Otherwise it fetches GitHub metadata, shallow-clones the repository into a temporary directory (progress streamed live), and scans files in parallel (`ThreadPoolExecutor`), streaming file metrics, the file tree and languages.
+4. Deep analysis then produces key files, frameworks/databases/dependencies, the file dependency graph, the call graph, the architecture diagram and the Quick Start commands.
+5. Meanwhile the code is chunked along symbols and embedded locally. The AI report waits for that index, up to `AI_REPORT_INDEX_WAIT_SECONDS`, then is written from retrieved excerpts.
+6. The clone is deleted. Sessions live in memory with a TTL, so chat, search and call-graph queries reuse the server-side data. The finished analysis is written to the cache.
 
-## 🏗️ Tech Stack
-
-**Backend**
-- FastAPI (Python)
-- GitPython
-- tree-sitter (Python, JS/TS, Java, Rust, C/C++ parsing), with `ast`/regex fallback
-- fastembed + numpy (local embeddings / vector search)
-- Groq API (chat and AI report)
-- Server-Sent Events (SSE) for streaming
-- Multi-threading (`ThreadPoolExecutor`)
-
-**Frontend**
-- Vite + React 18
-- TypeScript
-- Tailwind CSS
-- D3.js v7 (force-directed graphs, treemaps)
-- ReactFlow (architecture diagrams)
-- Recharts (pie charts, bar charts)
-- EventSource API (for SSE)
-
-**Storage**
-- In-memory sessions (TTL-evicted)
-- SQLite analysis cache on disk: finished results and embeddings keyed by `owner/repo@commit`, so re-analyzing an unchanged repo is instant and a new commit only embeds what changed
+For the full event list, endpoints and component details, see [docs/TechSpecs.md](docs/TechSpecs.md).
 
 ---
 
-## 📌 Constraints
+## Tech stack
 
-- No authentication or user accounts
-- No saved history
-- Public GitHub repositories only
-- Single server worker (sessions, vector indexes and rate limits live in memory)
-
----
-
-## 🛣️ Future Enhancements
-
-- User accounts & analysis history
-- Private repository support
-- Tree-sitter parsing for Go, C#, Kotlin and more
-- Repo comparison & evolution tracking
-- IDE integrations
+| | |
+|---|---|
+| **Frontend** | Vite 5, React 18, TypeScript, Tailwind CSS, D3.js v7 (graphs, treemap), ReactFlow (architecture), Recharts (charts), Axios + EventSource (HTTP / SSE) |
+| **Backend** | FastAPI + Uvicorn, `git` + GitPython, tree-sitter (Python, JS/TS, Java, Rust, C/C++) with `ast`/regex fallback, fastembed + numpy (local embeddings, `BAAI/bge-small-en-v1.5`), Groq API (chat and AI report, default model `openai/gpt-oss-120b`), SSE |
+| **Storage** | In-memory sessions (TTL-evicted); SQLite analysis + embedding cache on disk with an LRU size budget |
 
 ---
 
-## 🚀 Quick Start
+## Getting started
 
 ### Prerequisites
-
-- Python 3.10+ (3.11+ recommended: `pyproject.toml` / `Cargo.toml` parsing uses `tomllib`)
+- Python 3.10+ (3.11+ recommended; `pyproject.toml` / `Cargo.toml` parsing uses `tomllib`)
 - Node.js 18+
-- Git
-- A free [Groq API key](https://console.groq.com) for chat and the AI report
+- Git (the server shells out to `git` for clones and `git ls-remote`)
+- A free [Groq API key](https://console.groq.com) for chat and the AI report. Everything else works without it.
 
-### Backend Setup
+### 1. Clone
 
-1. Navigate to the server directory:
+```bash
+git clone https://github.com/Harshit1607/CodeExplorer.git
+cd CodeExplorer
+```
+
+### 2. Server (FastAPI, port 8000)
+
 ```bash
 cd server
-```
-
-2. Create and activate a virtual environment:
-```bash
 python -m venv venv
-source venv/bin/activate  # On Windows: venv\Scripts\activate
-```
-
-3. Install dependencies (includes tree-sitter and its language grammars):
-```bash
-pip install -r requirements.txt
-```
-
-4. Configure environment variables:
-```bash
-cp .env.example .env   # then set GROQ_API_KEY
-```
-
-5. Start the FastAPI server:
-```bash
+source venv/bin/activate          # Windows: venv\Scripts\activate
+pip install -r requirements.txt   # includes tree-sitter grammars and fastembed
+cp .env.example .env              # then set GROQ_API_KEY
 uvicorn app.main:app --reload
 ```
 
-The backend will be available at [http://localhost:8000](http://localhost:8000)
+The API runs at <http://localhost:8000>, with interactive docs at <http://localhost:8000/docs>. `server/start.sh` and `server/start.bat` do the same once the venv exists. On first start the embedding model is downloaded to `server/.cache/fastembed`.
 
-### Frontend Setup
+### 3. Client (Vite, port 3000)
 
-1. Navigate to the client directory:
 ```bash
 cd client
-```
-
-2. Install dependencies:
-```bash
 npm install
-```
-
-3. Configure environment variables:
-```bash
-cp .env.example .env.local   # VITE_API_URL=http://localhost:8000
-```
-
-4. Start the Vite development server:
-```bash
+cp .env.example .env.local        # VITE_API_URL=http://localhost:8000
 npm run dev
 ```
 
-The dashboard will be available at [http://localhost:3000](http://localhost:3000)
+Open <http://localhost:3000>, paste a public repository URL (e.g. `https://github.com/pallets/flask`) and click **Analyze Repository**.
 
-### Running Tests
+For step-by-step setup, verification and troubleshooting, see **[SETUP.md](SETUP.md)**.
+
+### Configuration
+
+Server settings are read from `server/.env`. [`server/.env.example`](server/.env.example) documents every one with its default. All are optional except `GROQ_API_KEY`. The ones you are most likely to touch:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `GROQ_API_KEY` | – | Required for chat and the AI report |
+| `GROQ_MODEL` | `openai/gpt-oss-120b` | Groq model used for chat and the report |
+| `GITHUB_TOKEN` | – | Raises the GitHub API limit (60 req/h without it). Recommended for shared deployments, because the repo size cap needs GitHub metadata |
+| `CORS_ALLOWED_ORIGINS` | *(localhost only)* | Comma-separated browser origins allowed to call the API |
+| `RATE_LIMIT_ENABLED` | `true` | Per-client limits (`RATE_LIMIT_ANALYZE`, `RATE_LIMIT_CHAT`, `RATE_LIMIT_SEARCH`) |
+| `RATE_LIMIT_PROXY_HOPS` | `0` | Set to the number of trusted reverse proxies in front of the server |
+| `MAX_REPO_SIZE_MB` / `CLONE_TIMEOUT_SECONDS` | `1500` / `300` | Refuse huge repositories; kill slow clones |
+| `ANALYSIS_CACHE_ENABLED` / `ANALYSIS_CACHE_DIR` / `ANALYSIS_CACHE_MAX_MB` | `true` / `server/.cache/analysis` / `2048` | The `owner/repo@commit` cache |
+| `VECTOR_SEARCH_ENABLED` / `MAX_INDEX_CHUNKS` | `true` / `10000` | Local embedding index and its size bound |
+
+The client has a single setting, `VITE_API_URL` in `client/.env.local` (default `http://localhost:8000`).
+
+---
+
+## Running tests
 
 ```bash
 cd server
@@ -163,68 +146,106 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-The suite runs a small sample project for each language (Python, TypeScript, Java, Rust, C++) through the full analyzer.
+The pytest suite (`server/tests/`) covers:
+- a mini-project per language run through the full analyzer
+- analysis quality (path classification, call-graph edges, architecture, workspace Quick Starts)
+- big-repo support (call-graph queries, the analysis cache, indexing filters)
+- docs/config indexing and AI-report grounding
+- GitHub URL normalization
+- security and server guards (CORS, body limits, rate limits, size caps, clone handling)
 
-### Usage
-
-1. Open the dashboard at [http://localhost:3000](http://localhost:3000)
-2. Enter a public GitHub repository URL (e.g., `https://github.com/facebook/react`)
-3. Click "Analyze Repository"
-4. Watch the **Real-time Pipeline** process the repository in 4 stages:
-   - **Stage 1**: Repository Meta Fetching
-   - **Stage 2**: Concurrent File Scanning & Complexity Mapping
-   - **Stage 3**: Deep Static Analysis (Call Graph, Architecture, Dependencies, Build Commands)
-   - **Stage 4**: AI Architecture Report Generation (the search index builds in parallel; the report waits up to `AI_REPORT_INDEX_WAIT_SECONDS` for it, then uses the part already built)
-5. Browse the results across different tabs:
-   - **AI Report**: Codebase summary written from retrieved code, with linked `path:line` citations
-   - **Quick Start**: Install / build / run / test commands per project
-   - **Chat**: Ask questions about the code, with source links
-   - **Search**: Hybrid semantic + keyword code search
-   - **Architecture**: Layered architecture diagram
-   - **Call Graph**: Function call relationships
-   - **Complexity**: Files ranked by complexity
-   - **Overview**: Key statistics and README preview
-   - **File Structure**: Interactive file tree
-   - **Languages**: Code distribution by language
-   - **Dependencies**: Dependencies grouped by ecosystem (Python, JS, Java, Rust, C/C++, Go)
-   - **File Dependencies**: File import graph
-   - **Key Files**: Important files and entry points
+For the client, `npm run lint` runs ESLint and `npm run build` type-checks and bundles into `client/dist/`.
 
 ---
 
-## 📁 Project Structure
+## Deployment
+
+The live demo serves the client from Vercel, and its `VITE_API_URL` points at a separately hosted FastAPI backend (Render). To deploy your own:
+
+- **Client:** build `client/` with `npm run build` and serve `client/dist/` from any static host (e.g. Vercel with `client` as the root directory). Set `VITE_API_URL` to the backend URL at build time.
+- **Server:** run `uvicorn app.main:app --host 0.0.0.0 --port 8000` with **a single worker**: sessions, vector indexes and rate limits live in process memory. The host needs `git` installed. Set:
+  - `GROQ_API_KEY`
+  - `CORS_ALLOWED_ORIGINS=<your client origin>`
+  - `GITHUB_TOKEN`
+  - `RATE_LIMIT_PROXY_HOPS=1` (or however many proxies sit in front) when behind a reverse proxy
+  
+  Point `ANALYSIS_CACHE_DIR` at persistent storage if you want the cache to survive restarts.
+
+More detail: [SETUP.md → Production Deployment](SETUP.md#production-deployment) and [docs/TechSpecs.md §9](docs/TechSpecs.md#9-rate-limiting--abuse-protection).
+
+---
+
+## API overview
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /api/analyze/stream?repo=&session_id=` | Start or reconnect to an analysis (SSE) |
+| `GET /api/analyze/{session_id}/status` | Pipeline and search-index status |
+| `GET /api/callgraph/{session_id}/functions` · `/node` · `/neighbourhood` | Paged, searchable call-graph queries |
+| `POST /api/chat` | Retrieval-augmented Q&A with sources |
+| `POST /api/search` · `GET /api/search/status` | Hybrid code search and index status |
+| `GET /api/health` | Health check |
+
+Parameters and event payloads are in [docs/TechSpecs.md §6](docs/TechSpecs.md#6-api-endpoints).
+
+---
+
+## Project structure
 
 ```
 CodeExplorer/
-├── client/                    # Vite + React frontend dashboard
+├── client/                     # Vite + React dashboard
 │   ├── src/
-│   │   ├── components/       # React components
-│   │   ├── hooks/            # useAnalysis (SSE) etc.
-│   │   └── main.tsx          # App entry
-│   └── package.json
-├── server/                    # FastAPI backend
+│   │   ├── App.tsx             # Layout, progress bar, activity log
+│   │   ├── components/         # Result tabs (CallGraph, RepoChat, AIReportSection, QuickStartGuide, …)
+│   │   ├── hooks/useAnalysis.ts# SSE client and analysis state
+│   │   ├── lib/                # GitHub URL helpers, path filters
+│   │   └── context/            # Dark / light theme
+│   └── .env.example            # VITE_API_URL
+├── server/                     # FastAPI backend
 │   ├── app/
-│   │   ├── api/              # API endpoints
-│   │   ├── core/             # Rate limiting, config
-│   │   ├── services/         # Analysis pipeline
-│   │   │   ├── source_parser.py      # tree-sitter symbols, imports, calls
-│   │   │   ├── import_resolver.py    # import -> file resolution per language
-│   │   │   ├── project_manifests.py  # dependencies + build/run commands
-│   │   │   ├── code_analyzer.py      # analysis orchestration
-│   │   │   ├── code_chunker.py       # RAG chunking
-│   │   │   └── streaming_pipeline.py # SSE pipeline
-│   │   └── main.py           # FastAPI app
-│   ├── tests/                # pytest suite
+│   │   ├── main.py             # App, CORS, body limit, routers
+│   │   ├── api/                # analyze (SSE), callgraph, chat, search
+│   │   ├── core/               # config, rate limiting, CORS, body limit
+│   │   └── services/
+│   │       ├── streaming_pipeline.py   # clone → scan → analysis → AI report, SSE events
+│   │       ├── source_parser.py        # tree-sitter symbols, imports, call sites
+│   │       ├── code_analyzer.py        # static analysis orchestration, call graph
+│   │       ├── import_resolver.py      # import → file resolution per language
+│   │       ├── project_manifests.py    # dependencies + Quick Start commands
+│   │       ├── architecture_service.py # layered architecture diagram
+│   │       ├── path_classifier.py      # primary / test / example / docs / generated
+│   │       ├── analysis_cache.py       # SQLite cache by owner/repo@commit
+│   │       ├── call_graph_query.py     # call-graph query endpoints
+│   │       ├── code_chunker.py, doc_files.py, vector_index.py, semantic_search.py
+│   │       ├── rag_retriever.py, chat_service.py         # RAG chat
+│   │       └── ai_analyzer.py, report_grounding.py       # AI architecture report
+│   ├── tests/                  # pytest suite
+│   ├── .env.example            # every server setting, with defaults
 │   ├── requirements.txt
 │   └── requirements-dev.txt
-└── docs/                     # Documentation
+├── docs/
+│   ├── PRD.md                  # Product requirements
+│   └── TechSpecs.md            # Technical specification
+└── SETUP.md                    # Detailed setup, troubleshooting, deployment
 ```
 
 ---
 
-## 📄 Documentation
+## Limitations
 
-- [Setup Guide](SETUP.md)
-- [Product Requirements Document](docs/PRD.md)
-- [Technical Specification](docs/TechSpecs.md)
-- [Client README](client/README.md)
+- Public GitHub repositories only; no authentication or saved history
+- Single server worker (in-memory sessions, indexes and rate limits); only the analysis cache persists
+- Chat and the AI report see a bounded slice of retrieved code (`CHAT_CONTEXT_CHARS`, `AI_REPORT_CODE_CHARS`) to fit the Groq free tier, and share its quota
+- Go, C#, Kotlin and the other regex-analyzed languages get less precise symbols and edges than the tree-sitter languages
+
+Planned directions are listed in [docs/PRD.md §8](docs/PRD.md#8-future-scope).
+
+---
+
+## Documentation
+
+- [SETUP.md](SETUP.md): detailed setup, troubleshooting and production notes
+- [docs/PRD.md](docs/PRD.md): product requirements
+- [docs/TechSpecs.md](docs/TechSpecs.md): architecture, API, analysis capabilities, limits
+- [client/README.md](client/README.md): frontend details

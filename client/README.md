@@ -96,6 +96,7 @@ client/
 │       ├── LanguagesSection.tsx / LanguageChart.tsx / FileStatsChart.tsx
 │       ├── KeyFilesSection.tsx
 │       ├── OverviewSection.tsx
+│       ├── VirtualList.tsx       # Virtualized long lists (call graph, file graph)
 │       └── GlobalSearch.tsx
 ├── vite.config.ts                # Dev server on port 3000, `@` -> src
 ├── .env.local                    # Environment variables (not in git)
@@ -116,7 +117,7 @@ client/
    - Stage 3: Deep Analysis
    - Stage 4: AI Reporting
 
-5. **View Results**: Browse through the 13 tabs: AI Report, Quick Start, Chat, Search, Architecture, Call Graph, Complexity, Overview, File Structure, Languages, Dependencies, File Dependencies, Key Files
+5. **View Results**: Browse through the 13 tabs: Quick Start, AI Insights, Chat, Call Graph, File Graph, Search, Architecture, Complexity, Overview, File Structure, Languages, Dependencies, Key Files
 
 ## Environment Variables
 
