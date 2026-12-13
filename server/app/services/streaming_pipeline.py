@@ -17,10 +17,19 @@ Before cloning, the repository's current commit is looked up (`git ls-remote`). 
 `owner/repo@sha` is in the analysis cache, the stored events are replayed and the search index
 is rebuilt from cached embeddings: no clone, no parsing, no embedding.
 
+A private repository is analyzed with the requester's own GitHub token (`github_token`). Such an
+analysis never reads or writes the analysis cache (nor the embedding cache) and is never shared
+with other sessions; the token is used for the metadata request and the clone only, then
+dropped. git gets it as an HTTP header through GIT_CONFIG_* environment variables, never in the
+clone URL, on the command line or in the clone's .git/config. Every git command runs without
+the server's own credentials (credential helpers, askpass), so without a token only public
+repositories are reachable, and only those reach the cache.
+
 The call graph is not streamed (tens of MB on big repos): `call_graph` carries a summary and
 the client queries /api/callgraph/... for the parts it shows.
 """
 import asyncio
+import base64
 import json
 import os
 import re
@@ -72,6 +81,8 @@ class _LiveAnalysis:
 _live_analyses: "weakref.WeakValueDictionary[str, _LiveAnalysis]" = weakref.WeakValueDictionary()
 
 HEARTBEAT = ": heartbeat\n\n"
+# How long an analysis started by POST /api/analyze/start waits for its first viewer (at least).
+_FIRST_VIEWER_GRACE_SECONDS = 30
 
 
 class PipelineError(Exception):
@@ -83,6 +94,26 @@ class PipelineCancelled(Exception):
 
 
 INTERNAL_ERROR_MESSAGE = "The analysis failed because of an internal error. Please try again."
+
+# User-facing errors about access to the repository (shown in the analysis form).
+PRIVATE_OR_MISSING_MESSAGE = ("Repository not found, or it is private. To analyze a private repository, "
+                              "add a GitHub access token that can read it.")
+TOKEN_REJECTED_MESSAGE = ("GitHub rejected the access token: it is invalid, expired or revoked. "
+                          "Create a new token and try again.")
+TOKEN_NO_ACCESS_MESSAGE = ("Repository not found, or the access token cannot read it. A fine-grained "
+                           "token needs this repository selected, with read-only Contents and "
+                           "Metadata permissions.")
+TOKEN_FORBIDDEN_MESSAGE = ("GitHub refused the access token for this repository. If the repository "
+                           "belongs to an organization, the token may need SSO authorization or the "
+                           "organization's approval.")
+# e.g. a fine-grained token with Metadata but without Contents permission.
+TOKEN_NO_CONTENTS_MESSAGE = ("The access token can see this repository but cannot read its code. "
+                             "Give the token read-only Contents permission.")
+# What git prints when GitHub refuses a clone.
+_GIT_AUTH_FAILED_RE = re.compile(r"Authentication failed|Invalid username or (?:token|password)"
+                                 r"|could not read Username", re.I)
+_GIT_NOT_FOUND_RE = re.compile(r"Repository not found|repository '[^']*' not found", re.I)
+_GIT_FORBIDDEN_RE = re.compile(r"returned error: 403|Permission to \S+ denied|access to repository not granted", re.I)
 
 # Clone folders are named `<session uuid>-<8 hex>`; only names like that are ever deleted
 # from CLONE_DIR, so pointing it at a shared directory can't wipe unrelated files.
@@ -101,6 +132,33 @@ def _kill_tree(proc: subprocess.Popen) -> None:
         pass
     if proc.poll() is None:
         proc.kill()
+
+
+def _basic_auth(token: str) -> str:
+    """The HTTP Basic credentials GitHub accepts for git over HTTPS with any kind of token."""
+    return base64.b64encode(f"x-access-token:{token}".encode()).decode()
+
+
+def git_env(token: Optional[str] = None) -> Dict[str, str]:
+    """
+    Environment for every git command. git never prompts and never uses credentials stored on
+    the server (credential helpers, askpass programs), so a private repository is only
+    reachable with the requester's token. That token is passed as an HTTP header for
+    https://github.com/ only, through GIT_CONFIG_* variables: they apply to this process alone
+    and are never written to the clone's .git/config, unlike `git clone -c`.
+    """
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": ""}
+    count = env.get("GIT_CONFIG_COUNT", "")
+    n = int(count) if count.isdigit() else 0   # keep entries the host itself passes this way
+    entries = [("credential.helper", "")]       # an empty helper resets the helper list
+    if token:
+        entries.append(("http.https://github.com/.extraHeader", f"Authorization: Basic {_basic_auth(token)}"))
+    for key, value in entries:
+        env[f"GIT_CONFIG_KEY_{n}"] = key
+        env[f"GIT_CONFIG_VALUE_{n}"] = value
+        n += 1
+    env["GIT_CONFIG_COUNT"] = str(n)
+    return env
 
 
 def clean_clone_dir(base_dir: Optional[str] = None) -> int:
@@ -158,14 +216,20 @@ class _CloneProgress(RemoteProgress):
             "phase": label,
             "current": int(cur_count),
             "total": int(max_count),
-            "message": (message or "").strip(),
+            "message": self.pipeline._redact((message or "").strip()),
         })
 
 
 class StreamingPipeline:
-    def __init__(self, repo_url: str, session_id: Optional[str] = None):
+    def __init__(self, repo_url: str, session_id: Optional[str] = None,
+                 github_token: Optional[str] = None):
         self.repo_url = repo_url.strip().rstrip("/")
         self.repo_id = str(uuid.UUID(session_id)) if session_id else str(uuid.uuid4())
+        # The requester's token: held until the clone is done, then dropped (see _drop_token).
+        # `authenticated` outlives it: such an analysis never touches the cache.
+        self._github_token: Optional[str] = github_token or None
+        self._secrets: List[str] = [github_token, _basic_auth(github_token)] if github_token else []
+        self.authenticated = bool(github_token)
 
         self.base_dir = config.CLONE_DIR
         # Unique per pipeline, so a restarted session never shares a folder with the old one.
@@ -289,6 +353,28 @@ class StreamingPipeline:
         self.warnings.append(message)
         self.emit("warning", stage, None, {"message": message})
 
+    def _redact(self, text: str) -> str:
+        """`text` with the requester's token (in any form git or httpx might print) masked."""
+        for secret in self._secrets:
+            text = text.replace(secret, "***")
+        return text
+
+    def _drop_token(self) -> None:
+        """Forget the requester's token: it is only needed for the metadata request and the clone."""
+        self._github_token = None
+        self._secrets = []
+
+    def _cache(self):
+        """The analysis cache, or None for an analysis made with a token (private code is never
+        cached, and nothing cached is served to it)."""
+        return None if self.authenticated else get_cache()
+
+    def expect_viewer(self) -> None:
+        """Started without a viewer (POST /api/analyze/start): cancelled like an abandoned analysis
+        unless one subscribes in time."""
+        if not self.clients:
+            self._arm_abandon_timer(max(config.ANALYSIS_ABANDON_GRACE_SECONDS, _FIRST_VIEWER_GRACE_SECONDS))
+
     async def _in_thread(self, fn, *args):
         return await self.loop.run_in_executor(self.executor, fn, *args)
 
@@ -307,16 +393,21 @@ class StreamingPipeline:
         index_task: Optional[asyncio.Task] = None
         save = None
         try:
-            self.emit("clone_progress", "Cloning", 1, {"phase": "Checking for a cached analysis"})
-            cached = await self._load_cached()
+            if self.authenticated:
+                self.emit("clone_progress", "Cloning", 1, {"phase": "Checking access to the repository"})
+                cached = None
+            else:
+                self.emit("clone_progress", "Cloning", 1, {"phase": "Checking for a cached analysis"})
+                cached = await self._load_cached()
             if cached:
                 store = await self._replay_cached(cached)
             else:
-                store = self._store_in_cache
+                store = None if self.authenticated else self._store_in_cache
                 # Metadata first: its size decides whether the repository may be cloned at all.
                 await self._fetch_repo_meta()
                 self._check_repo_size()
                 await self._clone_repo()
+                self._drop_token()
                 await self._scan_files()
 
                 index_task = asyncio.create_task(self._build_search_index())
@@ -343,10 +434,11 @@ class StreamingPipeline:
         except Exception as e:
             if index_task and not index_task.done():
                 index_task.cancel()
-            print(f"[{self.repo_id}] pipeline failed: {e!r}")
-            message = str(e) if isinstance(e, PipelineError) else INTERNAL_ERROR_MESSAGE
+            print(f"[{self.repo_id}] pipeline failed: {self._redact(repr(e))}")
+            message = self._redact(str(e)) if isinstance(e, PipelineError) else INTERNAL_ERROR_MESSAGE
             self.emit("error", "Pipeline", None, {"message": message, "fatal": True}, terminal=True)
         finally:
+            self._drop_token()
             self.is_done = True
             self.touch()
             if self._abandon_timer:
@@ -377,30 +469,49 @@ class StreamingPipeline:
         if not ids:
             return
         headers = {"Accept": "application/vnd.github+json"}
-        if config.GITHUB_TOKEN:
-            headers["Authorization"] = f"Bearer {config.GITHUB_TOKEN}"
+        # The requester's own token, never the server's, for an analysis made with a token.
+        token = self._github_token if self.authenticated else config.GITHUB_TOKEN
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
         try:
             # Renamed / transferred repositories answer with a redirect to the new location.
             async with httpx.AsyncClient(timeout=10.0, headers=headers, follow_redirects=True) as client:
                 resp = await client.get(f"https://api.github.com/repos/{ids[0]}/{ids[1]}")
-            if resp.status_code == 200:
-                meta = resp.json()
-                self.repo_meta.update({
-                    "name": meta.get("name"),
-                    "description": meta.get("description"),
-                    "stars": meta.get("stargazers_count"),
-                    "language": meta.get("language"),
-                    "size": meta.get("size"),
-                    "default_branch": meta.get("default_branch"),
-                })
-                self.emit("repo_meta", "Cloning", 2, self.repo_meta)
-            elif resp.status_code in (403, 429):
-                self.warn("Cloning", "GitHub API rate limit reached; repository metadata is limited. Set GITHUB_TOKEN to raise the limit.")
-            else:
-                self.warn("Cloning", f"GitHub API returned {resp.status_code} for repository metadata.")
+            status = resp.status_code
+            meta = resp.json() if status == 200 else None
+            if status == 200 and not isinstance(meta, dict):
+                raise ValueError("unexpected repository metadata")
+            rate_limited = status == 429 or (status == 403 and (
+                resp.headers.get("x-ratelimit-remaining") == "0" or "rate limit" in resp.text.lower()))
         except Exception as e:
-            print(f"[{self.repo_id}] repository metadata request failed: {e!r}")
+            print(f"[{self.repo_id}] repository metadata request failed: {self._redact(repr(e))}")
             self.warn("Cloning", "Could not fetch repository metadata from GitHub.")
+            return
+
+        if self.authenticated and not rate_limited and status in (401, 403, 404):
+            # The token's answer decides at once, instead of a confusing clone failure later.
+            raise PipelineError({401: TOKEN_REJECTED_MESSAGE, 403: TOKEN_FORBIDDEN_MESSAGE,
+                                 404: TOKEN_NO_ACCESS_MESSAGE}[status])
+        if status == 200:
+            if meta.get("private") and not self.authenticated:
+                # Visible only through the server's GITHUB_TOKEN: never to an anonymous requester.
+                raise PipelineError(PRIVATE_OR_MISSING_MESSAGE)
+            self.repo_meta.update({
+                "name": meta.get("name"),
+                "description": meta.get("description"),
+                "stars": meta.get("stargazers_count"),
+                "language": meta.get("language"),
+                "size": meta.get("size"),
+                "default_branch": meta.get("default_branch"),
+            })
+            self.emit("repo_meta", "Cloning", 2, self.repo_meta)
+        elif status in (403, 429):
+            if self.authenticated:
+                self.warn("Cloning", "GitHub API rate limit reached for this token; repository metadata is limited.")
+            else:
+                self.warn("Cloning", "GitHub API rate limit reached; repository metadata is limited. Set GITHUB_TOKEN to raise the limit.")
+        else:
+            self.warn("Cloning", f"GitHub API returned {status} for repository metadata.")
 
     def _check_repo_size(self) -> None:
         """Refuse repositories above MAX_REPO_SIZE_MB (GitHub reports `size` in KB)."""
@@ -421,7 +532,7 @@ class StreamingPipeline:
         except (PipelineError, PipelineCancelled):
             raise
         except Exception as e:
-            print(f"[{self.repo_id}] clone failed: {e!r}")
+            print(f"[{self.repo_id}] clone failed: {self._redact(repr(e))}")
             raise PipelineError("Clone failed: could not run git.")
 
         # Fallback metadata when the GitHub API was unavailable.
@@ -437,9 +548,9 @@ class StreamingPipeline:
             raise PipelineCancelled()
         cmd = ["git", "clone", "--depth", "1", "--single-branch", "--progress",
                "--", self.repo_url, self.repo_path]
-        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}   # never wait for credentials
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.PIPE, env=env, start_new_session=True)
+                                stderr=subprocess.PIPE, env=git_env(self._github_token),
+                                start_new_session=True)
         self._clone_proc = proc
         if self.cancelled:   # cancel() ran before the process handle was published
             _kill_tree(proc)
@@ -484,10 +595,7 @@ class StreamingPipeline:
         if self._clone_timed_out:
             raise PipelineError(f"Clone failed: timed out after {config.CLONE_TIMEOUT_SECONDS}s.")
         if code != 0:
-            detail = "\n".join(progress.error_lines + tail)
-            m = re.search(r"(?:fatal|error): [^\n]+", detail)
-            reason = m.group(0).strip().rstrip("'") if m else "repository not found, private, or unreachable"
-            raise PipelineError(f"Clone failed: {reason}")
+            raise PipelineError(self._clone_failure(self._redact("\n".join(progress.error_lines + tail))))
         repo = Repo(self.repo_path)
         try:
             self.commit_sha = repo.head.commit.hexsha   # the cache key of this analysis
@@ -497,6 +605,24 @@ class StreamingPipeline:
             return repo.active_branch.name
         except Exception:
             return None
+
+    def _clone_failure(self, detail: str) -> str:
+        """The user-facing message for a failed clone, from git's output."""
+        # For a private repository GitHub asks for credentials, or answers "not found".
+        not_found = _GIT_NOT_FOUND_RE.search(detail)
+        auth_failed = _GIT_AUTH_FAILED_RE.search(detail)
+        if not self.authenticated:
+            if not_found or auth_failed:
+                return PRIVATE_OR_MISSING_MESSAGE
+        elif not_found:
+            return TOKEN_NO_ACCESS_MESSAGE
+        elif auth_failed:
+            return TOKEN_REJECTED_MESSAGE
+        elif _GIT_FORBIDDEN_RE.search(detail):
+            return TOKEN_NO_CONTENTS_MESSAGE
+        m = re.search(r"(?:fatal|error): [^\n]+", detail)
+        reason = m.group(0).strip().rstrip("'") if m else "repository not found, private, or unreachable"
+        return f"Clone failed: {reason}"
 
     # ----------------------------------------------------------- stage 2: scan
     async def _scan_files(self) -> None:
@@ -689,7 +815,7 @@ class StreamingPipeline:
                 chunks = await self._in_thread(self._chunk_files)
             # Chunked even without vector search: the AI report quotes entry points and key files.
             self.chunks = chunks
-            if get_cache() is not None:
+            if self._cache() is not None:
                 self._cache_chunks = chunks
         finally:
             self._chunks_ready.set()
@@ -715,7 +841,7 @@ class StreamingPipeline:
                                       "searchable": done > 0})
 
         # Dedicated thread so a long embedding job never starves the analysis pool.
-        await asyncio.to_thread(index.build, chunks, _progress, get_cache())
+        await asyncio.to_thread(index.build, chunks, _progress, self._cache())
         if index.status != "ready":
             self.warn(stage, index.error or "Semantic index unavailable; search falls back to keywords.")
         self.emit("search_index_ready", stage, None, index.info())
@@ -730,7 +856,7 @@ class StreamingPipeline:
             proc = subprocess.Popen(
                 ["git", "ls-remote", "--", self.repo_url, "HEAD"], stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, start_new_session=True,
+                env=git_env(self._github_token), start_new_session=True,
             )
         except (OSError, subprocess.SubprocessError):
             return None
@@ -751,7 +877,7 @@ class StreamingPipeline:
         return m.group(1) if m else None
 
     async def _load_cached(self) -> Optional[Dict[str, Any]]:
-        cache = get_cache()
+        cache = self._cache()
         if cache is None:
             return None
         sha = await self._in_thread(self._ls_remote_head)
@@ -816,7 +942,7 @@ class StreamingPipeline:
 
     def _share(self, payload: Dict[str, Any]) -> None:
         """Offer this session's finished data to later sessions of the same commit."""
-        if self.vector_index.status != "ready" or not self.commit_sha:
+        if self.authenticated or self.vector_index.status != "ready" or not self.commit_sha:
             return
         # The shared index already holds the chunks.
         self._live = _LiveAnalysis({**payload, "chunks": []}, self.vector_index)
@@ -824,7 +950,7 @@ class StreamingPipeline:
 
     def _store_in_cache(self) -> None:
         """Save a finished analysis for the next request of this commit (blocking)."""
-        cache = get_cache()
+        cache = self._cache()
         if cache is None or not self.commit_sha:
             return
         t = time.time()
@@ -847,7 +973,7 @@ class StreamingPipeline:
 
     def _store_ai_report(self) -> None:
         """Add an AI report regenerated on replay to the stored analysis (blocking)."""
-        cache = get_cache()
+        cache = self._cache()
         key = analysis_key(self.repo_url, self.commit_sha)
         stored = cache.get_analysis(key) if cache else None
         if stored:
