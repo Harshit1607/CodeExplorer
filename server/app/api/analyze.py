@@ -123,6 +123,7 @@ async def _start_new(request: Request, repo: str, session_id: str,
 # are base62 plus `_`; anything else (e.g. a newline that could inject a header) is refused.
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]{1,255}")
 INVALID_TOKEN_MESSAGE = "That doesn't look like a GitHub access token. Paste the token exactly as GitHub shows it."
+EXPIRED_MESSAGE = "This analysis has expired. Start it again with your GitHub access token."
 
 
 @router.post("/analyze/start")
@@ -162,7 +163,7 @@ async def analyze_start(request: Request):
 
 
 @router.get("/analyze/stream")
-async def analyze_stream(request: Request, repo: str = "", session_id: str = None):
+async def analyze_stream(request: Request, repo: str = "", session_id: str = None, reconnect: bool = False):
     if _foreign(request):
         return JSONResponse({"detail": "Origin not allowed."}, status_code=403)
     try:
@@ -180,6 +181,9 @@ async def analyze_stream(request: Request, repo: str = "", session_id: str = Non
         # Reconnects (EventSource retries automatically) never count against limits. This is
         # also how the client follows an analysis started by POST /analyze/start.
         print(f"Reconnecting to session: {pipeline.repo_id}")
+    elif reconnect:
+        # Sessions started with a token only reconnect: never restart them anonymously.
+        return _rejected_stream(EXPIRED_MESSAGE)
     else:
         # Without a token: public repositories only (the pipeline never uses server credentials).
         try:

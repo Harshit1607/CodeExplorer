@@ -320,6 +320,54 @@ def test_stream_never_takes_a_token_from_the_url(fake_pipelines):
     assert p.github_token is None
 
 
+def _sse_messages(resp):
+    return [json.loads(line[len("data: "):]) for line in resp.text.splitlines() if line.startswith("data: ")]
+
+
+def _assert_expired(resp):
+    (msg,) = _sse_messages(resp)
+    assert msg["event"] == "error"
+    assert msg["data"] == {"message": analyze_api.EXPIRED_MESSAGE, "fatal": True}
+
+
+def test_reconnect_only_to_an_unknown_session_is_expired_and_starts_nothing(fake_pipelines, monkeypatch):
+    monkeypatch.setattr(config, "RATE_LIMIT_ENABLED", True)
+    monkeypatch.setitem(rate_limit.RULES, "analyze", parse_limits("1/minute"))
+    client = TestClient(app)
+    for _ in range(3):
+        _assert_expired(client.get("/api/analyze/stream",
+                                   params={"repo": REPO, "session_id": str(uuid.uuid4()), "reconnect": 1}))
+    assert fake_pipelines == []
+    assert sessions._sessions == {}
+    # Not counted against the analysis quota: a real start still goes through.
+    assert client.post("/api/analyze/start", json={"repo": REPO, "github_token": TOKEN}).status_code == 200
+
+
+@pytest.mark.parametrize("cancelled, repo", [(True, REPO), (False, "https://github.com/acme/other-repo")])
+def test_reconnect_only_to_a_cancelled_or_other_repo_session_is_expired(cancelled, repo, fake_pipelines):
+    client = TestClient(app)
+    session_id = client.post("/api/analyze/start", json={"repo": REPO, "github_token": TOKEN}).json()["session_id"]
+    (p,) = fake_pipelines
+    p.cancelled = cancelled
+    _assert_expired(client.get("/api/analyze/stream", params={"repo": repo, "session_id": session_id, "reconnect": 1}))
+    assert len(fake_pipelines) == 1
+
+
+def test_reconnect_only_to_a_live_session_reconnects(fake_pipelines):
+    client = TestClient(app)
+    session_id = client.post("/api/analyze/start", json={"repo": REPO, "github_token": TOKEN}).json()["session_id"]
+    resp = client.get("/api/analyze/stream", params={"repo": REPO, "session_id": session_id, "reconnect": 1})
+    assert _sse_messages(resp) == [{}]   # the fake pipeline's own event, not an error
+    assert len(fake_pipelines) == 1
+
+
+def test_stream_without_the_reconnect_flag_still_starts_a_new_analysis(fake_pipelines):
+    session_id = str(uuid.uuid4())
+    TestClient(app).get("/api/analyze/stream", params={"repo": REPO, "session_id": session_id})
+    (p,) = fake_pipelines
+    assert (p.repo_url, p.repo_id, p.github_token) == (REPO, session_id, None)
+
+
 @pytest.mark.parametrize("body", [
     {"repo": REPO, "github_token": "ghp_abc\r\nX-Injected: 1"},   # header injection
     {"repo": REPO, "github_token": "not a token"},

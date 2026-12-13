@@ -1,8 +1,6 @@
 import { useState, useEffect } from 'react';
 import { normalizeGithubUrl } from '../lib/githubUrl';
 
-/** Only used when the user asks to remember the token for this tab (never localStorage). */
-const TOKEN_STORAGE_KEY = 'codeexplorer_github_token';
 // GitHub tokens (ghp_…, github_pat_…, gho_…, legacy hex) are letters, digits and `_` only.
 const TOKEN_RE = /^[A-Za-z0-9_]{1,255}$/;
 const NEW_TOKEN_URL = 'https://github.com/settings/personal-access-tokens/new';
@@ -23,24 +21,14 @@ export default function RepositoryInput({
 }: RepositoryInputProps) {
   const [repoUrl, setRepoUrl] = useState('');
   const [localError, setLocalError] = useState('');
-  // The token lives in memory only, unless the user asks to remember it for this tab.
-  const [token, setToken] = useState(() => sessionStorage.getItem(TOKEN_STORAGE_KEY) ?? '');
-  const [rememberToken, setRememberToken] = useState(() => sessionStorage.getItem(TOKEN_STORAGE_KEY) !== null);
-  const [showToken, setShowToken] = useState(() => sessionStorage.getItem(TOKEN_STORAGE_KEY) !== null);
+  // The token lives in memory only.
+  const [token, setToken] = useState('');
+  const [showToken, setShowToken] = useState(false);
 
   const error = localError || externalError;
 
-  useEffect(() => {
-    if (rememberToken && token) {
-      sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
-    } else {
-      sessionStorage.removeItem(TOKEN_STORAGE_KEY);
-    }
-  }, [token, rememberToken]);
-
   const clearToken = () => {
     setToken('');
-    setRememberToken(false);
     setShowToken(false);
   };
 
@@ -114,16 +102,6 @@ export default function RepositoryInput({
               </h2>
             </div>
           </div>
-          {token && (
-            <button
-              type="button"
-              onClick={clearToken}
-              className="self-start md:self-center px-3 py-2 text-sm font-medium text-[var(--text-secondary)] bg-[var(--bg-tertiary)] border border-[var(--border-color)] hover:border-primary-400 hover:text-primary-500 rounded-lg transition-colors"
-              title="Remove the GitHub access token from this page"
-            >
-              Forget GitHub token
-            </button>
-          )}
         </div>
       </div>
     );
@@ -219,15 +197,6 @@ export default function RepositoryInput({
             <p className="text-xs text-amber-700 dark:text-amber-400">
               The repository's code is sent to the AI provider (Groq) to write the AI report and answer chat questions.
             </p>
-            <label className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
-              <input
-                type="checkbox"
-                checked={rememberToken}
-                onChange={(e) => setRememberToken(e.target.checked)}
-                disabled={isLoading}
-              />
-              Remember the token in this browser tab until it is closed (otherwise it is kept only until you reload)
-            </label>
           </div>
         )}
 

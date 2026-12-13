@@ -33,7 +33,7 @@ The repository is the only source of truth. Static analysis comes from real pars
 
 ### Private repositories
 - **Bring your own token.** Open *Private repository? Use a GitHub access token* in the form and paste a GitHub personal access token. A [fine-grained token](https://github.com/settings/personal-access-tokens/new) limited to the repository, with read-only **Contents** and **Metadata** permissions, is enough.
-- **The token is only used to read the repository.** It is sent once, in the body of `POST /api/analyze/start`, used for that analysis's GitHub metadata request and clone (instead of the server's `GITHUB_TOKEN`), then dropped. It never goes in a URL, a log line, a stream event or the clone's git config: git gets it as an HTTP header through environment variables. The browser keeps it in memory, or in `sessionStorage` if you tick *Remember*, and *Clear token* / *Forget GitHub token* removes it.
+- **The token is only used to read the repository.** It is sent once, in the body of `POST /api/analyze/start`, used for that analysis's GitHub metadata request and clone (instead of the server's `GITHUB_TOKEN`), then dropped. It never goes in a URL, a log line, a stream event or the clone's git config: git gets it as an HTTP header through environment variables. The browser keeps it in memory only (a reload forgets it), and *Clear token* removes it. Reloading the page reconnects to a running analysis; once the server has forgotten that analysis, you are asked to start it again with your token (it is never restarted without one).
 - **Private analyses stay private.** They are never cached or shared with other sessions, and chat, search and the call graph reach them only through the analysis's unguessable session id. As with any analysis, code excerpts are sent to Groq for the AI report and chat.
 
 ### Safe to host
@@ -187,7 +187,7 @@ More detail: [SETUP.md → Production Deployment](SETUP.md#production-deployment
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /api/analyze/stream?repo=&session_id=` | Start or reconnect to an analysis (SSE) |
+| `GET /api/analyze/stream?repo=&session_id=[&reconnect=1]` | Start or reconnect to an analysis (SSE); `reconnect=1` only reconnects |
 | `POST /api/analyze/start` | Start an analysis with a GitHub access token (private repositories); returns the session id to stream |
 | `GET /api/analyze/{session_id}/status` | Pipeline and search-index status |
 | `GET /api/callgraph/{session_id}/functions` · `/node` · `/neighbourhood` | Paged, searchable call-graph queries |

@@ -94,9 +94,20 @@ function describe(eventName: string, data: any): string | null {
   }
 }
 
+/**
+ * Marks a stored session as started with a GitHub token (never the token itself): reconnecting
+ * to it must not start a new, anonymous analysis once the server has forgotten it.
+ */
+const tokenSessionKey = (repoUrl: string) => `codeexplorer_token_session_${repoUrl}`;
+
+function clearSession(repoUrl: string) {
+  sessionStorage.removeItem(`codeexplorer_session_${repoUrl}`);
+  sessionStorage.removeItem(tokenSessionKey(repoUrl));
+}
+
 /** Forget the remembered repo so a reload after a fatal error doesn't retry it forever. */
 function forgetRepo(repoUrl: string) {
-  sessionStorage.removeItem(`codeexplorer_session_${repoUrl}`);
+  clearSession(repoUrl);
   if (sessionStorage.getItem('codeexplorer_last_repo') === repoUrl) {
     sessionStorage.removeItem('codeexplorer_last_repo');
   }
@@ -141,9 +152,13 @@ export function useAnalysis() {
     eventSourceRef.current?.close();
   }, []);
 
-  /** Follow an analysis over SSE (starts it, unless the session already exists). */
-  const openStream = useCallback((repoUrl: string, sessionId: string) => {
-    const es = new EventSource(`${API_BASE_URL}/api/analyze/stream?repo=${encodeURIComponent(repoUrl)}&session_id=${sessionId}`);
+  /**
+   * Follow an analysis over SSE (starts it, unless the session already exists). With
+   * `reconnectOnly` the server never starts one: a missing session is a fatal "expired" error.
+   */
+  const openStream = useCallback((repoUrl: string, sessionId: string, reconnectOnly = false) => {
+    const es = new EventSource(`${API_BASE_URL}/api/analyze/stream?repo=${encodeURIComponent(repoUrl)}&session_id=${sessionId}`
+      + (reconnectOnly ? '&reconnect=1' : ''));
     eventSourceRef.current = es;
 
     es.onopen = () => {
@@ -285,7 +300,7 @@ export function useAnalysis() {
     const repoUrl = normalizeGithubUrl(rawRepoUrl) ?? rawRepoUrl.trim();
 
     if (forceNew || githubToken) {
-      sessionStorage.removeItem(`codeexplorer_session_${repoUrl}`);
+      clearSession(repoUrl);
     }
     sessionStorage.setItem('codeexplorer_last_repo', repoUrl);
 
@@ -297,10 +312,12 @@ export function useAnalysis() {
         .then(sessionId => {
           if (controller.signal.aborted) return;
           startRequestRef.current = null;
-          // A reload reconnects with the session id alone; the token is not needed again.
+          // Reconnects (reloads, EventSource retries) only follow this session: once the server has
+          // forgotten it, the analysis must be started again with the token, never anonymously.
           sessionStorage.setItem(`codeexplorer_session_${repoUrl}`, sessionId);
+          sessionStorage.setItem(tokenSessionKey(repoUrl), '1');
           setState(s => ({ ...s, sessionId }));
-          openStream(repoUrl, sessionId);
+          openStream(repoUrl, sessionId, true);
         })
         .catch((err: Error) => {
           if (controller.signal.aborted) return;
@@ -312,6 +329,7 @@ export function useAnalysis() {
     }
 
     let sessionId = sessionStorage.getItem(`codeexplorer_session_${repoUrl}`);
+    const reconnectOnly = sessionId !== null && sessionStorage.getItem(tokenSessionKey(repoUrl)) !== null;
     if (!sessionId) {
       sessionId = crypto.randomUUID
         ? crypto.randomUUID()
@@ -321,7 +339,7 @@ export function useAnalysis() {
     }
 
     setState({ ...initialState(), sessionId, stage: 'Connecting...', status: 'connecting' });
-    openStream(repoUrl, sessionId);
+    openStream(repoUrl, sessionId, reconnectOnly);
   }, [stopCurrent, openStream]);
 
   const cancelAnalysis = useCallback(() => {
@@ -335,7 +353,7 @@ export function useAnalysis() {
     stopCurrent();
     const lastRepo = sessionStorage.getItem('codeexplorer_last_repo');
     if (lastRepo) {
-      sessionStorage.removeItem(`codeexplorer_session_${lastRepo}`);
+      clearSession(lastRepo);
       sessionStorage.removeItem('codeexplorer_last_repo');
     }
     setState(s => ({ ...s, status: 'idle', stage: '', error: null, progress: 0 }));
