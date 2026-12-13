@@ -1,4 +1,5 @@
 import asyncio
+import re
 import uuid
 from typing import Optional
 from fastapi import APIRouter, HTTPException, Request
@@ -72,17 +73,97 @@ def _is_session_id(value: str) -> bool:
         return False
 
 
-@router.get("/analyze/stream")
-async def analyze_stream(request: Request, repo: str = "", session_id: str = None):
-    # EventSource requests skip the CORS preflight, so a foreign page could start
-    # analyses it can't even read; refuse them before any work is done. No-cors loads
-    # (<img>, <script>, iframes) carry no Origin, so fall back to Sec-Fetch-Site.
+def _foreign(request: Request) -> bool:
+    """
+    EventSource requests and simple (form) POSTs skip the CORS preflight, so a foreign page
+    could start analyses it can't even read; they are refused before any work is done.
+    No-cors loads (<img>, <script>, iframes) carry no Origin, so fall back to Sec-Fetch-Site.
+    """
     origin = request.headers.get("origin")
     if origin:
-        foreign = not origin_allowed(origin)
+        return not origin_allowed(origin)
+    return request.headers.get("sec-fetch-site") in ("cross-site", "same-site")
+
+
+class _Refused(Exception):
+    """A new analysis refused by a capacity or rate limit (worth retrying after `retry_after`)."""
+
+    def __init__(self, message: str, retry_after: int):
+        super().__init__(message)
+        self.message, self.retry_after = message, retry_after
+
+
+async def _start_new(request: Request, repo: str, session_id: str,
+                     github_token: Optional[str] = None) -> StreamingPipeline:
+    """Start a new analysis, or raise _Refused."""
+    # Capacity checks (per client, then global) come before the rate limit, so a
+    # "busy" rejection doesn't use up the client's quota.
+    client = client_key(request)
+    if not await _make_room_for(client):
+        raise _Refused("You already have an analysis running. Wait for it to finish, "
+                       "or close it, before starting another.", PER_CLIENT_RETRY_SECONDS)
+    if sessions.active_count() >= config.MAX_CONCURRENT_ANALYSES:
+        raise _Refused("The server is busy analyzing other repositories. Please try again in a minute.", 30)
+    retry_after = rate_check("analyze", request)
+    if retry_after is not None:
+        raise _Refused(too_many_message("analyze", retry_after), retry_after)
+
+    if github_token:
+        pipeline = StreamingPipeline(repo, session_id, github_token=github_token)
     else:
-        foreign = request.headers.get("sec-fetch-site") in ("cross-site", "same-site")
-    if foreign:
+        pipeline = StreamingPipeline(repo, session_id)
+    pipeline.client_key = client
+    sessions.add(session_id, pipeline)
+    pipeline.start()
+    print(f"Started new session: {session_id}" + (" (with a GitHub token)" if github_token else ""))
+    return pipeline
+
+
+# GitHub tokens (classic `ghp_…`, fine-grained `github_pat_…`, OAuth / app tokens, legacy hex)
+# are base62 plus `_`; anything else (e.g. a newline that could inject a header) is refused.
+_TOKEN_RE = re.compile(r"[A-Za-z0-9_]{1,255}")
+INVALID_TOKEN_MESSAGE = "That doesn't look like a GitHub access token. Paste the token exactly as GitHub shows it."
+
+
+@router.post("/analyze/start")
+async def analyze_start(request: Request):
+    """
+    Start an analysis with the requester's GitHub token (private repositories). Body:
+    `{"repo": <github url>, "github_token": <token>}`. The token travels in the body, never in a
+    URL, is never echoed back, and only the new analysis gets it. Returns a fresh `session_id`,
+    which the client then follows with GET /analyze/stream (a reconnect: no second analysis).
+    The body is parsed by hand: FastAPI's validation errors would echo it, token included.
+    """
+    if _foreign(request):
+        return JSONResponse({"detail": "Origin not allowed."}, status_code=403)
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        return JSONResponse({"detail": "Send a JSON object with `repo` and `github_token`."}, status_code=400)
+    repo, token = body.get("repo"), body.get("github_token")
+    try:
+        repo = normalize_github_url(repo if isinstance(repo, str) else "")
+    except ValueError as e:
+        return JSONResponse({"detail": str(e)}, status_code=400)
+    token = token.strip() if isinstance(token, str) else ""
+    if not _TOKEN_RE.fullmatch(token):
+        return JSONResponse({"detail": INVALID_TOKEN_MESSAGE}, status_code=400)
+
+    session_id = str(uuid.uuid4())   # chosen by the server: unguessable by construction
+    try:
+        pipeline = await _start_new(request, repo, session_id, github_token=token)
+    except _Refused as r:
+        return JSONResponse({"detail": r.message, "rate_limited": True, "retry_after": r.retry_after},
+                            status_code=429, headers={"Retry-After": str(r.retry_after)})
+    pipeline.expect_viewer()
+    return JSONResponse({"session_id": session_id}, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/analyze/stream")
+async def analyze_stream(request: Request, repo: str = "", session_id: str = None):
+    if _foreign(request):
         return JSONResponse({"detail": "Origin not allowed."}, status_code=403)
     try:
         repo = normalize_github_url(repo)
@@ -96,27 +177,15 @@ async def analyze_stream(request: Request, repo: str = "", session_id: str = Non
         pipeline = None  # session id reused for a different repo, or its analysis was cancelled
 
     if pipeline:
-        # Reconnects (EventSource retries automatically) never count against limits.
+        # Reconnects (EventSource retries automatically) never count against limits. This is
+        # also how the client follows an analysis started by POST /analyze/start.
         print(f"Reconnecting to session: {pipeline.repo_id}")
     else:
-        # Capacity checks (per client, then global) come before the rate limit, so a
-        # "busy" rejection doesn't use up the client's quota.
-        client = client_key(request)
-        if not await _make_room_for(client):
-            return _rejected_stream("You already have an analysis running. Wait for it to finish, "
-                                    "or close it, before starting another.", PER_CLIENT_RETRY_SECONDS)
-        if sessions.active_count() >= config.MAX_CONCURRENT_ANALYSES:
-            return _rejected_stream("The server is busy analyzing other repositories. Please try again in a minute.", 30)
-        retry_after = rate_check("analyze", request)
-        if retry_after is not None:
-            return _rejected_stream(too_many_message("analyze", retry_after), retry_after)
-
-        session_id = session_id or str(uuid.uuid4())
-        pipeline = StreamingPipeline(repo, session_id)
-        pipeline.client_key = client
-        sessions.add(session_id, pipeline)
-        pipeline.start()
-        print(f"Started new session: {session_id}")
+        # Without a token: public repositories only (the pipeline never uses server credentials).
+        try:
+            pipeline = await _start_new(request, repo, session_id or str(uuid.uuid4()))
+        except _Refused as r:
+            return _rejected_stream(r.message, r.retry_after)
 
     # Snapshot + subscribe happen synchronously, so nothing is missed or duplicated.
     history, client_q = pipeline.subscribe()

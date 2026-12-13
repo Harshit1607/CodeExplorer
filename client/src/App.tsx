@@ -9,8 +9,8 @@ function App() {
   const { theme, toggleTheme } = useTheme();
   const { state: analysisState, startAnalysis, resetAnalysis } = useAnalysis();
 
-  const handleAnalysisStart = (repoUrl: string) => {
-    startAnalysis(repoUrl, true);
+  const handleAnalysisStart = (repoUrl: string, githubToken?: string) => {
+    startAnalysis(repoUrl, true, githubToken);
   };
 
   useEffect(() => {

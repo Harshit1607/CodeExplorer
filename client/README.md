@@ -107,7 +107,7 @@ client/
 
 1. **Start the Backend**: Ensure the FastAPI backend is running on `http://localhost:8000`
 
-2. **Enter Repository URL**: Input a public GitHub repository URL (e.g., `https://github.com/facebook/react`)
+2. **Enter Repository URL**: Input a GitHub repository URL (e.g., `https://github.com/facebook/react`). For a private repository, also open *Private repository? Use a GitHub access token* and paste a token that can read it
 
 3. **Analyze**: Click "Analyze Repository" to start the **Streaming Analysis Pipeline**
 
