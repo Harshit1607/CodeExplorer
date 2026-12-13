@@ -2,7 +2,7 @@
 
 ## 1. Overview
 
-CodeExplorer is a free developer tool that analyzes a public GitHub repository and provides structured, repository-grounded insights into the codebase. The tool helps developers understand project architecture, key modules, dependencies, and code relationships through interactive visualizations and AI-powered features.
+CodeExplorer is a free developer tool that analyzes a GitHub repository (public, or private with the user's own access token) and provides structured, repository-grounded insights into the codebase. The tool helps developers understand project architecture, key modules, dependencies, and code relationships through interactive visualizations and AI-powered features.
 
 ---
 
