@@ -302,9 +302,9 @@ export function useAnalysis() {
     if (forceNew || githubToken) {
       clearSession(repoUrl);
     }
-    sessionStorage.setItem('codeexplorer_last_repo', repoUrl);
-
     if (githubToken) {
+      // A reload before the session exists returns to the form, never to an anonymous start.
+      sessionStorage.removeItem('codeexplorer_last_repo');
       setState({ ...initialState(), stage: 'Connecting...', status: 'connecting' });
       const controller = new AbortController();
       startRequestRef.current = controller;
@@ -316,6 +316,7 @@ export function useAnalysis() {
           // forgotten it, the analysis must be started again with the token, never anonymously.
           sessionStorage.setItem(`codeexplorer_session_${repoUrl}`, sessionId);
           sessionStorage.setItem(tokenSessionKey(repoUrl), '1');
+          sessionStorage.setItem('codeexplorer_last_repo', repoUrl);
           setState(s => ({ ...s, sessionId }));
           openStream(repoUrl, sessionId, true);
         })
@@ -328,6 +329,7 @@ export function useAnalysis() {
       return;
     }
 
+    sessionStorage.setItem('codeexplorer_last_repo', repoUrl);
     let sessionId = sessionStorage.getItem(`codeexplorer_session_${repoUrl}`);
     const reconnectOnly = sessionId !== null && sessionStorage.getItem(tokenSessionKey(repoUrl)) !== null;
     if (!sessionId) {
