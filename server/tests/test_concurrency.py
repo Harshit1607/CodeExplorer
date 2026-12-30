@@ -1,0 +1,554 @@
+"""
+Several people at once: analyses beyond the global limit wait in line (and see their position)
+instead of being refused, people analyzing the same commit at the same time share one run, all
+analyses share one bounded thread pool, and a used-up AI quota (shared by every user) is
+answered at once with a clear message instead of a minute-long wait per question.
+"""
+import asyncio
+import json
+import subprocess
+import sys
+import threading
+import uuid
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.api import analyze as analyze_api
+from app.core import config, rate_limit
+from app.core.rate_limit import limiter, parse_limits
+from app.main import app
+from app.services import ai_analyzer, chat_service, streaming_pipeline
+from app.services.analysis_queue import AnalysisQueue, analysis_queue
+from app.services.llm import client_kwargs, llm_cooldown, map_llm_error
+from app.services.semantic_search import keyword_search
+from app.services.session_store import SessionStore, sessions
+from app.services.streaming_pipeline import PipelineError, StreamingPipeline
+
+REPO = "https://github.com/pallets/itsdangerous"
+
+
+@pytest.fixture(autouse=True)
+def _isolated(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "CLONE_DIR", str(tmp_path / "clones"))
+    monkeypatch.setattr(config, "RATE_LIMIT_ENABLED", False)
+    monkeypatch.setattr(config, "VECTOR_SEARCH_ENABLED", False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    sessions._sessions.clear()
+    limiter.reset()
+    yield
+    sessions._sessions.clear()
+
+
+def _events(pipeline):
+    return [json.loads(m[len("data: "):]) for m in pipeline.history]
+
+
+def _drain(q: asyncio.Queue):
+    """Every event a viewer received so far (coalesced events included, unlike the history)."""
+    out = []
+    while not q.empty():
+        msg, _terminal = q.get_nowait()
+        out.append(json.loads(msg[len("data: "):]))
+    return out
+
+
+def _positions(received):
+    return [e["data"]["position"] for e in received if e["event"] == "queued"]
+
+
+async def _until(predicate, timeout=10.0):
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not predicate():
+        if asyncio.get_running_loop().time() > deadline:
+            raise AssertionError("condition not reached in time")
+        await asyncio.sleep(0.01)
+
+
+def _stub_pipeline(gate: asyncio.Event, started: list, name: str) -> StreamingPipeline:
+    """A pipeline whose stages are stubs: no network, no clone. Its "clone" waits for `gate`."""
+    p = StreamingPipeline(REPO, str(uuid.uuid4()))
+
+    async def nothing(*_a):
+        return None
+
+    async def clone():
+        started.append(name)
+        await gate.wait()
+
+    p._load_cached = nothing
+    p._fetch_repo_meta = nothing
+    p._clone_repo = clone
+    p._scan_files = nothing
+    p._run_deep_analysis = nothing
+    p._generate_ai_report = nothing
+    p._build_search_index = nothing
+    return p
+
+
+# --------------------------------------------------------------------------- the line
+def test_analyses_beyond_the_limit_wait_in_line_and_see_their_position(monkeypatch):
+    monkeypatch.setattr(config, "MAX_CONCURRENT_ANALYSES", 1)
+
+    async def scenario():
+        gate, started = asyncio.Event(), []
+        pipelines = [_stub_pipeline(gate, started, n) for n in ("first", "second", "third")]
+        queues = []
+        for p in pipelines:
+            queues.append(p.subscribe()[1])
+            p.start()
+            await asyncio.sleep(0.01)
+        await _until(lambda: analysis_queue.waiting == 2)
+        assert started == ["first"]
+        gate.set()
+        await _until(lambda: all(p.is_done for p in pipelines))
+        return started, pipelines, [_drain(q) for q in queues]
+
+    started, pipelines, received = asyncio.run(scenario())
+    assert started == ["first", "second", "third"]   # first come, first served
+    assert _positions(received[0]) == []
+    assert _positions(received[1]) == [1]
+    assert _positions(received[2]) == [2, 1]
+    queued = next(e for e in received[2] if e["event"] == "queued")
+    assert queued["data"] == {"position": 2, "waiting": 2, "running": 1, "slots": 1}
+    for p in pipelines:
+        assert _events(p)[-1]["event"] == "analysis_complete"
+    assert analysis_queue.running == 0 and analysis_queue.waiting == 0
+
+
+def test_an_abandoned_analysis_leaves_the_line(monkeypatch):
+    monkeypatch.setattr(config, "MAX_CONCURRENT_ANALYSES", 1)
+    monkeypatch.setattr(config, "ANALYSIS_ABANDON_GRACE_SECONDS", 0)
+
+    async def scenario():
+        gate, started = asyncio.Event(), []
+        first, second, third = (_stub_pipeline(gate, started, n) for n in ("first", "second", "third"))
+        queues = {}
+        for p in (first, second, third):
+            queues[p] = p.subscribe()[1]
+            p.start()
+            await asyncio.sleep(0.01)
+        await _until(lambda: analysis_queue.waiting == 2)
+        second.unsubscribe(queues[second])   # its tab was closed
+        await _until(lambda: second.is_done)
+        await _until(lambda: analysis_queue.position(third) == 1)
+        gate.set()
+        await _until(lambda: first.is_done and third.is_done)
+        return started, second, _drain(queues[third])
+
+    started, second, third_received = asyncio.run(scenario())
+    assert second.cancelled
+    assert started == ["first", "third"]
+    assert _positions(third_received) == [2, 1]
+
+
+def test_a_slot_granted_to_a_cancelled_waiter_goes_to_the_next(monkeypatch):
+    monkeypatch.setattr(config, "MAX_CONCURRENT_ANALYSES", 1)
+
+    async def scenario():
+        line = AnalysisQueue()
+        await line.acquire("a")
+        b = asyncio.create_task(line.acquire("b"))
+        c = asyncio.create_task(line.acquire("c"))
+        await asyncio.sleep(0)
+        assert line.waiting == 2
+        line.release("a")   # b is granted the slot...
+        b.cancel()          # ...but cancelled before it could take it
+        await asyncio.gather(b, return_exceptions=True)
+        await asyncio.wait_for(c, 1)
+        return line
+
+    line = asyncio.run(scenario())
+    assert line.running == 1 and line.waiting == 0
+
+
+class _Unfinished:
+    """Stands in for StreamingPipeline at the HTTP layer: stays running, stream ends at once."""
+
+    def __init__(self, repo_url, session_id):
+        self.repo_url, self.repo_id = repo_url, session_id
+        self.is_done = self.cancelled = False
+        self.clients, self.followers = set(), set()
+        self.client_key = None
+
+    @property
+    def running(self):
+        return not self.is_done and not self.cancelled
+
+    def start(self):
+        pass
+
+    def touch(self):
+        pass
+
+    def subscribe(self):
+        q = asyncio.Queue()
+        q.put_nowait(("data: {}\n\n", True))
+        return [], q
+
+    def unsubscribe(self, _q):
+        pass
+
+
+def _occupy(running: int, waiting: int) -> None:
+    """Fill the analysis slots and the line with stand-ins."""
+    analysis_queue._running = {object() for _ in range(running)}
+    analysis_queue._waiting = [(object(), SimpleNamespace(done=lambda: False), None) for _ in range(waiting)]
+
+
+def test_only_a_full_line_refuses_new_analyses(monkeypatch):
+    monkeypatch.setattr(analyze_api, "StreamingPipeline", _Unfinished)
+    monkeypatch.setattr(config, "MAX_CONCURRENT_ANALYSES", 1)
+    monkeypatch.setattr(config, "MAX_QUEUED_ANALYSES", 1)
+
+    def start(ip):
+        client = TestClient(app, client=(ip, 5000))
+        resp = client.get("/api/analyze/stream", params={"repo": REPO, "session_id": str(uuid.uuid4())})
+        return [json.loads(line[len("data: "):]) for line in resp.text.splitlines() if line.startswith("data: ")]
+
+    _occupy(running=1, waiting=0)
+    assert start("203.0.113.1")[0].get("event") != "error"   # accepted: it will wait in line
+    _occupy(running=1, waiting=1)
+    (refused,) = start("203.0.113.2")
+    assert refused["event"] == "error" and refused["data"]["rate_limited"] is True
+    assert "waiting line is full" in refused["data"]["message"]
+
+    monkeypatch.setattr(config, "MAX_QUEUED_ANALYSES", 0)   # the old behaviour: no line at all
+    _occupy(running=1, waiting=0)
+    (refused,) = start("203.0.113.3")
+    assert "busy analyzing other repositories" in refused["data"]["message"]
+
+
+def test_a_run_that_finds_the_line_full_is_refused_then(monkeypatch):
+    # Admitted while there was room, but the line filled up before it needed a slot.
+    monkeypatch.setattr(config, "MAX_CONCURRENT_ANALYSES", 1)
+    monkeypatch.setattr(config, "MAX_QUEUED_ANALYSES", 1)
+
+    async def scenario():
+        gate, started = asyncio.Event(), []
+        pipelines = [_stub_pipeline(gate, started, n) for n in ("first", "second", "third")]
+        for p in pipelines:
+            p.start()
+            await asyncio.sleep(0.01)
+        await _until(lambda: pipelines[2].is_done)
+        gate.set()
+        await _until(lambda: all(p.is_done for p in pipelines))
+        return pipelines
+
+    first, second, third = asyncio.run(scenario())
+    assert _events(first)[-1]["event"] == _events(second)[-1]["event"] == "analysis_complete"
+    last = _events(third)[-1]
+    assert last["event"] == "error" and "waiting line is full" in last["data"]["message"]
+
+
+# --------------------------------------------------------------------------- shared runs
+def _make_repo(path):
+    (path / "src").mkdir(parents=True)
+    (path / "src" / "core.py").write_text("from src.util import helper\n\n\ndef run():\n    return helper()\n")
+    (path / "src" / "util.py").write_text("def helper():\n    return 2\n")
+    git = ["git", "-C", str(path), "-c", "user.email=t@t", "-c", "user.name=t"]
+    subprocess.run(git[:3] + ["init", "-q", "-b", "main"], check=True)
+    subprocess.run(git + ["add", "."], check=True)
+    subprocess.run(git + ["commit", "-q", "-m", "init"], check=True)
+    return path
+
+
+@pytest.fixture
+def local_repo(tmp_path, monkeypatch):
+    async def no_meta(self):
+        return None
+    monkeypatch.setattr(StreamingPipeline, "_fetch_repo_meta", no_meta)
+    return _make_repo(tmp_path / "remote" / "owner" / "demo")
+
+
+@pytest.fixture
+def gated_clone(monkeypatch):
+    """Clones wait for the returned event; the list counts the clones that really ran."""
+    gate, clones = asyncio.Event(), []
+    real = StreamingPipeline._clone_repo
+
+    async def clone(self):
+        await gate.wait()
+        clones.append(self)
+        await real(self)
+
+    monkeypatch.setattr(StreamingPipeline, "_clone_repo", clone)
+    return gate, clones
+
+
+def test_people_analyzing_the_same_commit_at_once_share_one_run(local_repo, monkeypatch):
+    clones = []
+    real = StreamingPipeline._run_clone
+    monkeypatch.setattr(StreamingPipeline, "_run_clone", lambda self, progress: clones.append(self) or real(self, progress))
+
+    async def scenario():
+        a, b = StreamingPipeline(str(local_repo)), StreamingPipeline(str(local_repo))
+        await asyncio.gather(a.run(), b.run())
+        return a, b
+
+    a, b = asyncio.run(scenario())
+    assert len(clones) == 1
+    leader, follower = (a, b) if clones[0] is a else (b, a)
+    assert follower._leader is leader
+    for p in (a, b):
+        assert _events(p)[-1]["event"] == "analysis_complete", _events(p)[-1]
+    assert follower.analyzer.files is leader.analyzer.files and "src/core.py" in follower.analyzer.files
+    assert follower.call_graph_query().summary() == leader.call_graph_query().summary()
+    shared = [e for e in _events(follower) if e["event"] == "shared_run"]
+    assert len(shared) == 1 and "instead of running it twice" in shared[0]["data"]["message"]
+    kinds = lambda p: sorted(e["event"] for e in _events(p) if e["event"] not in ("clone_progress", "shared_run"))
+    assert kinds(follower) == kinds(leader)
+    assert not streaming_pipeline._in_flight
+
+
+def test_a_shared_run_outlives_its_own_viewers(local_repo, gated_clone, monkeypatch):
+    monkeypatch.setattr(config, "ANALYSIS_ABANDON_GRACE_SECONDS", 0)
+    gate, clones = gated_clone
+
+    async def scenario():
+        a = StreamingPipeline(str(local_repo))
+        _, qa = a.subscribe()
+        a.start()
+        await _until(lambda: a in streaming_pipeline._in_flight.values())
+        b = StreamingPipeline(str(local_repo))
+        b.subscribe()
+        b.start()
+        await _until(lambda: a.followers)
+        a.unsubscribe(qa)   # the person who started it left; the other one still watches
+        await asyncio.sleep(0.1)
+        assert a.running
+        gate.set()
+        await _until(lambda: a.is_done and b.is_done)
+        return a, b
+
+    a, b = asyncio.run(scenario())
+    assert not a.cancelled and len(clones) == 1
+    assert _events(b)[-1]["event"] == "analysis_complete"
+
+
+def test_when_every_viewer_of_a_shared_run_leaves_it_is_cancelled(local_repo, gated_clone, monkeypatch):
+    monkeypatch.setattr(config, "ANALYSIS_ABANDON_GRACE_SECONDS", 0)
+
+    async def scenario():
+        a = StreamingPipeline(str(local_repo))
+        _, qa = a.subscribe()
+        a.start()
+        await _until(lambda: a in streaming_pipeline._in_flight.values())
+        b = StreamingPipeline(str(local_repo))
+        _, qb = b.subscribe()
+        b.start()
+        await _until(lambda: a.followers)
+        a.unsubscribe(qa)
+        b.unsubscribe(qb)
+        await _until(lambda: a.is_done and b.is_done)
+        return a, b
+
+    a, b = asyncio.run(scenario())
+    assert a.cancelled and b.cancelled
+
+
+def test_a_failed_shared_run_fails_its_followers_with_the_same_message(local_repo, monkeypatch):
+    gate = asyncio.Event()
+
+    async def failing_clone(self):
+        await gate.wait()
+        raise PipelineError("Clone failed: repository not found")
+
+    monkeypatch.setattr(StreamingPipeline, "_clone_repo", failing_clone)
+
+    async def scenario():
+        a = StreamingPipeline(str(local_repo))
+        a.start()
+        await _until(lambda: a in streaming_pipeline._in_flight.values())
+        b = StreamingPipeline(str(local_repo))
+        b.start()
+        await _until(lambda: a.followers)
+        gate.set()
+        await _until(lambda: a.is_done and b.is_done)
+        return a, b
+
+    for p in asyncio.run(scenario()):
+        last = _events(p)[-1]
+        assert last["event"] == "error" and last["data"]["message"] == "Clone failed: repository not found"
+
+
+def test_leaving_a_shared_run_keeps_it_going_for_the_others():
+    p = StreamingPipeline(REPO, str(uuid.uuid4()))
+    p.client_key = "203.0.113.1"
+    p.followers.add(object())
+    p.leave()   # its starter began another analysis: no longer counts against them
+    assert not p.cancelled and p.client_key is None
+    p.followers.clear()
+    p.leave()
+    assert p.cancelled
+
+
+# --------------------------------------------------------------------------- threads
+def test_analyses_share_one_bounded_thread_pool(tmp_path, monkeypatch):
+    async def no_meta(self):
+        return None
+    monkeypatch.setattr(StreamingPipeline, "_fetch_repo_meta", no_meta)
+    monkeypatch.setattr(config, "ANALYSIS_WORKERS", 2)
+    monkeypatch.setattr(streaming_pipeline, "_executor", None)
+    repos = [_make_repo(tmp_path / "remote" / "owner" / f"repo{i}") for i in range(3)]
+
+    async def scenario():
+        pipelines = [StreamingPipeline(str(r)) for r in repos]
+        await asyncio.gather(*(p.run() for p in pipelines))
+        return pipelines
+
+    try:
+        pipelines = asyncio.run(scenario())
+        pool_threads = len(streaming_pipeline._executor._threads)
+        names = [t.name for t in threading.enumerate()]
+    finally:
+        if streaming_pipeline._executor:
+            streaming_pipeline._executor.shutdown(wait=False)
+    assert all(_events(p)[-1]["event"] == "analysis_complete" for p in pipelines)
+    assert 1 <= pool_threads <= 2
+    assert not any(n.startswith("pipeline-") for n in names)   # no pool per analysis any more
+
+
+# --------------------------------------------------------------------------- shared AI quota
+class _GroqRateLimit(Exception):
+    status_code = 429
+
+    def __init__(self, retry_after="30", message="Rate limit reached for model on tokens per minute "
+                                                 "(TPM): Limit 8000, Used 8000. Please try again in 30s."):
+        super().__init__(message)
+        self.response = SimpleNamespace(headers={"retry-after": retry_after} if retry_after else {})
+
+
+def _answer(content="answer"):
+    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+
+def test_a_used_up_ai_quota_is_answered_at_once_without_spending_anyones_quota(monkeypatch):
+    calls = []
+
+    class Completions:
+        def create(self, **kw):
+            calls.append(kw)
+            if len(calls) == 1:
+                raise _GroqRateLimit()
+            return _answer()
+
+    fake = SimpleNamespace(chat=SimpleNamespace(completions=Completions()))
+    monkeypatch.setattr(chat_service, "get_groq_client", lambda: fake)
+    monkeypatch.setattr(chat_service, "build_chat_context", lambda *a: ("CTX", [], "files"))
+    monkeypatch.setattr(config, "RATE_LIMIT_ENABLED", True)
+    monkeypatch.setitem(rate_limit.RULES, "chat", parse_limits("2/minute"))
+    client = TestClient(app)
+    ask = {"question": "What does it do?", "analysis_data": {"repoMeta": {}}}
+
+    first = client.post("/api/chat", json=ask)
+    assert first.status_code == 429 and first.headers["retry-after"] == "30"
+    assert "all users of this server share" in first.json()["detail"]
+    assert "try again in 30s" in first.json()["detail"]
+    for _ in range(3):   # everyone else: told at once, Groq is not asked again
+        again = client.post("/api/chat", json=ask)
+        assert again.status_code == 429 and 0 < int(again.headers["retry-after"]) <= 30
+    assert len(calls) == 1
+
+    llm_cooldown.reset()   # Groq's retry time has passed
+    # The refused questions did not use up the person's own chat quota (2/minute): one more is allowed.
+    assert client.post("/api/chat", json=ask).status_code == 200
+    limited = client.post("/api/chat", json=ask)
+    assert limited.status_code == 429 and "Too many chat requests" in limited.json()["detail"]
+
+
+def test_the_ai_report_does_not_wait_for_its_own_rate_limit_during_the_cooldown(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    llm_cooldown.trip(120)
+    analyzer = ai_analyzer.AIAnalyzer({"repoMeta": {}})
+
+    async def must_not_be_called(**_kw):
+        raise AssertionError("Groq was called during the cooldown")
+
+    analyzer.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=must_not_be_called)))
+    report = asyncio.run(analyzer.generate_report())
+    assert "error" in report and "all users of this server share" in report["error"]
+
+
+def test_rate_limit_wait_comes_from_the_header_or_the_message():
+    err = map_llm_error(_GroqRateLimit(retry_after=None,
+                                       message="Rate limit reached on requests per day (RPD): Limit 1000, Used 1000. "
+                                               "Please try again in 1h2m3.5s."))
+    assert err.status_code == 429 and err.headers["Retry-After"] == str(3600 + 120 + 4)
+    assert "daily AI quota" in err.detail and "about 62 min" in err.detail
+    assert llm_cooldown.daily and llm_cooldown.remaining() > 3000
+
+    llm_cooldown.reset()
+    err = map_llm_error(_GroqRateLimit(retry_after=None, message="rate_limit_exceeded"))
+    assert err.headers["Retry-After"] == "10"   # no retry time given: a short pause
+
+
+def test_groq_clients_do_not_retry_rate_limits_by_default(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    assert client_kwargs() == {"api_key": "test-key", "max_retries": 0}
+    assert chat_service.get_groq_client().max_retries == 0
+    assert ai_analyzer.get_groq_client().max_retries == 0
+    monkeypatch.setattr(config, "GROQ_MAX_RETRIES", 2)
+    assert chat_service.get_groq_client().max_retries == 2
+
+
+# --------------------------------------------------------------------------- shared state
+def test_session_store_is_safe_to_use_from_several_threads():
+    # Switch threads very often, as a loaded server does, so an unguarded dict access shows up.
+    interval = sys.getswitchinterval()
+    store = SessionStore(ttl_seconds=0, max_sessions=50)
+    errors = []
+
+    def finished():
+        return SimpleNamespace(is_done=True, clients=set(), cancelled=False, last_access=0.0,
+                               running=False, client_key=None, touch=lambda: None)
+
+    def worker():
+        try:
+            for _ in range(2000):
+                store.add(str(uuid.uuid4()), finished())   # expired at once: every call sweeps
+                store.get("missing")
+                store.running_for_client("203.0.113.1")
+        except Exception as e:  # "dictionary changed size during iteration" without the lock
+            errors.append(e)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    sys.setswitchinterval(1e-6)
+    try:
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    finally:
+        sys.setswitchinterval(interval)
+    assert errors == []
+
+
+# --------------------------------------------------------------------------- search cost
+def test_keyword_ranking_is_unchanged():
+    """Scores computed by the implementation before the dead fuzzy-matching calls were removed."""
+    files = {
+        "src/auth/login_handler.py": {"functions": ["handleLogin", "hash_password", "parseXMLConfig"],
+                                      "classes": ["LoginHandler"], "imports": ["bcrypt"]},
+        "src/db/user_repository.py": {"functions": ["find_user", "save_user"], "classes": ["UserRepository"],
+                                      "imports": ["sqlalchemy"]},
+        "src/api/routes.py": {"functions": ["register_routes", "get_user"], "classes": [], "imports": ["fastapi"]},
+        "tests/test_login.py": {"functions": ["test_login"], "classes": [], "imports": ["pytest"]},
+    }
+    expected = {
+        "login": [("function", "handleLogin", 33.0), ("class", "LoginHandler", 30.8), ("function", "test_login", 30.0),
+                  ("file", "login_handler.py", 26.4), ("file", "test_login.py", 24.0)],
+        "user database": [("function", "find_user", 42.0), ("function", "save_user", 42.0),
+                          ("class", "UserRepository", 36.4), ("file", "user_repository.py", 31.2),
+                          ("function", "get_user", 22.5)],
+        "password hash": [("function", "hash_password", 71.4), ("function", "handleLogin", 9.0),
+                          ("class", "LoginHandler", 8.4), ("file", "login_handler.py", 7.2),
+                          ("function", "parseXMLConfig", 6.0)],
+        "XMLConfig": [("function", "parseXMLConfig", 22.5)],
+        "api route handler": [("function", "register_routes", 52.5), ("file", "routes.py", 42.0),
+                              ("class", "LoginHandler", 33.6), ("function", "get_user", 29.4),
+                              ("file", "login_handler.py", 28.8)],
+    }
+    for query, ranking in expected.items():
+        assert [(r["type"], r["name"], r["score"]) for r in keyword_search(query, files, 5)] == ranking, query

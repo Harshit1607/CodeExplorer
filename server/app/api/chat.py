@@ -1,11 +1,12 @@
 import traceback
 from typing import List, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from app.core.rate_limit import rate_limit
 from app.services.chat_service import chat_about_repo
+from app.services.llm import check_llm_available
 from app.services.session_store import sessions
 
 router = APIRouter()
@@ -40,7 +41,10 @@ class ChatResponse(BaseModel):
     retrieval: str = "none"   # semantic | files | none
 
 
-@router.post("/chat", response_model=ChatResponse, dependencies=[rate_limit("chat")])
+# While the AI quota all users share is used up, chat answers at once (before the per-client
+# rate limit, so a refused question doesn't use up the person's own quota).
+@router.post("/chat", response_model=ChatResponse,
+             dependencies=[Depends(check_llm_available), rate_limit("chat")])
 def chat(data: ChatRequest):
     """Chat about an analyzed repository (retrieval-augmented when a session index exists)."""
     if not data.question.strip():

@@ -382,10 +382,7 @@ def _run_report(monkeypatch, analyzed, index_task_factory, wait_seconds, key="te
         task.cancel()
         return elapsed
 
-    try:
-        elapsed = asyncio.run(scenario())
-    finally:
-        pipeline.executor.shutdown(wait=False)
+    elapsed = asyncio.run(scenario())
     return pipeline, elapsed
 
 

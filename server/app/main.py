@@ -30,8 +30,10 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="CodeExplorer", lifespan=lifespan)
 
 
+# async (like the status endpoints): answered on the event loop, never queued behind the
+# threadpool that sync endpoints (chat, search) share, so health checks stay fast under load.
 @app.get("/api/health")
-def health():
+async def health():
     return {"status": "ok", "vector_search": Embedder.is_enabled()}
 
 app.add_middleware(BodySizeLimitMiddleware, max_bytes=config.MAX_REQUEST_BODY_MB * 1024 * 1024)

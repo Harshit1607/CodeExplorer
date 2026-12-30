@@ -193,6 +193,12 @@ python -c "import tree_sitter_python"
 **Problem**: `429 Too Many Requests` / "rate limited"
 - **Solution**: Wait for the `Retry-After` time, or relax the limits for local development in `server/.env` (`RATE_LIMIT_ENABLED=false`)
 
+**Problem**: "You are #N in line" / "The server is busy: ... the waiting line is full"
+- **Solution**: `MAX_CONCURRENT_ANALYSES` (default 3) analyses run at once; later ones wait in line and start automatically, up to `MAX_QUEUED_ANALYSES` (default 10) waiting. Raise them in `server/.env` if the machine has memory to spare (each running analysis holds its repository in memory)
+
+**Problem**: Chat says the AI usage limit "all users of this server share" is reached
+- **Solution**: The Groq quota is shared by everyone using the server. Chat is available again after the time shown; search and the analysis keep working. A paid Groq plan or a model with higher limits (`GROQ_MODEL`) raises the quota
+
 ### Frontend Issues
 
 **Problem**: `npm install` fails
@@ -282,6 +288,7 @@ pip install -r requirements.txt   # includes tree-sitter grammars
 uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 Behind a reverse proxy, set `RATE_LIMIT_PROXY_HOPS=1` so rate limits apply per real client.
+To check how the server copes with several people at once on your hardware, run `python -m loadtest.harness` in `server/` (see `docs/TechSpecs.md` §9).
 
 2. **Frontend**: Build the static site and serve `client/dist/` with any static host
 ```bash

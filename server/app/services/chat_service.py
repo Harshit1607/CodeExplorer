@@ -16,7 +16,7 @@ from fastapi import HTTPException
 from groq import Groq
 
 from app.core import config
-from app.services.llm import completion_kwargs, groq_api_key, map_llm_error
+from app.services.llm import check_llm_available, client_kwargs, completion_kwargs, groq_api_key, map_llm_error
 from app.services.rag_retriever import RepoRetriever
 
 OVERVIEW_MAX_CHARS = 4500
@@ -32,7 +32,7 @@ def get_groq_client():
     api_key = groq_api_key()
     if not api_key:
         raise HTTPException(status_code=500, detail="Chat feature is not configured. GROQ_API_KEY is missing.")
-    return Groq(api_key=api_key)
+    return Groq(**client_kwargs())
 
 
 # ---------------------------------------------------------------------------
@@ -304,6 +304,7 @@ def chat_about_repo(question: str, analysis_data: Optional[dict], chat_history: 
         messages.append({"role": msg["role"], "content": (msg.get("content") or "")[:HISTORY_MESSAGE_MAX_CHARS]})
     messages.append({"role": "user", "content": question})
 
+    check_llm_available()   # another request may have hit the shared rate limit meanwhile
     try:
         response = client.chat.completions.create(messages=messages, **completion_kwargs(config.CHAT_MAX_TOKENS, 0.3))
         answer = (response.choices[0].message.content or "").strip()

@@ -25,7 +25,10 @@ def _list(name: str) -> List[str]:
 SERVER_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 # --- Pipeline -------------------------------------------------------------
-ANALYSIS_WORKERS = _int("ANALYSIS_WORKERS", 8)
+# Threads for the CPU-bound analysis steps (parsing, graphs, chunking), shared by every running
+# analysis: Python threads share one interpreter lock, so more threads add no speed, only latency
+# for everyone else's requests.
+ANALYSIS_WORKERS = _int("ANALYSIS_WORKERS", 2)
 SCAN_BATCH_SIZE = _int("SCAN_BATCH_SIZE", 64)          # files per file_complexity_batch event
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN") or None        # optional: raises GitHub API rate limit
 # Where repositories are cloned. Leftover clone folders in it are deleted at startup.
@@ -49,7 +52,10 @@ RATE_LIMIT_CHAT = os.getenv("RATE_LIMIT_CHAT", "6/minute;100/day")         # Gro
 RATE_LIMIT_SEARCH = os.getenv("RATE_LIMIT_SEARCH", "60/minute")
 RATE_LIMIT_PROXY_HOPS = _int("RATE_LIMIT_PROXY_HOPS", 0)   # trusted reverse proxies in front of the server
 MAX_CONCURRENT_ANALYSES = _int("MAX_CONCURRENT_ANALYSES", 3)  # global; each clones + embeds on the CPU
-MAX_ANALYSES_PER_CLIENT = _int("MAX_ANALYSES_PER_CLIENT", 1)  # running analyses per client; 0 disables
+# New analyses beyond MAX_CONCURRENT_ANALYSES wait in line (their position is streamed) up to this
+# many; only beyond that are they refused. 0 refuses as soon as every slot is busy.
+MAX_QUEUED_ANALYSES = _int("MAX_QUEUED_ANALYSES", 10)
+MAX_ANALYSES_PER_CLIENT = _int("MAX_ANALYSES_PER_CLIENT", 1)  # running or queued analyses per client; 0 disables
 
 # --- Sessions -------------------------------------------------------------
 SESSION_TTL_SECONDS = _int("SESSION_TTL_SECONDS", 60 * 60)  # keep finished sessions for 1h
@@ -87,6 +93,10 @@ MAX_AVG_LINE_LENGTH = _int("MAX_AVG_LINE_LENGTH", 250)
 # Free tier limit is ~8k tokens/minute *including* the answer, so keep prompts tight.
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 GROQ_REASONING_EFFORT = os.getenv("GROQ_REASONING_EFFORT", "low")  # low | medium | high (gpt-oss models only)
+# Retries of a failed Groq request. The SDK waits out a rate limit (up to a minute per retry) while
+# the person waits and every retry spends the quota all users share, so 0 answers at once instead;
+# after a rate limit, chat answers "try again in N s" without calling Groq until then.
+GROQ_MAX_RETRIES = _int("GROQ_MAX_RETRIES", 0)
 CHAT_CONTEXT_CHARS = _int("CHAT_CONTEXT_CHARS", 14000)   # repo overview + retrieved code
 CHAT_MAX_TOKENS = _int("CHAT_MAX_TOKENS", 1536)
 CHAT_HISTORY_MESSAGES = _int("CHAT_HISTORY_MESSAGES", 6)

@@ -5,7 +5,7 @@ from fastapi import HTTPException
 from typing import Dict, Any, List, Optional
 
 from app.core import config
-from app.services.llm import completion_kwargs, groq_api_key, map_llm_error
+from app.services.llm import client_kwargs, completion_kwargs, groq_api_key, llm_cooldown, map_llm_error, shared_limit_error
 from app.services.report_grounding import ReportGrounding, check_citations
 from app.services.path_classifier import is_primary, primary_paths
 
@@ -13,7 +13,7 @@ def get_groq_client():
     api_key = groq_api_key()
     if not api_key:
         return None
-    return AsyncGroq(api_key=api_key)
+    return AsyncGroq(**client_kwargs())
 
 class AIAnalyzer:
     def __init__(self, analysis_data: Dict[str, Any], grounding: Optional[ReportGrounding] = None):
@@ -26,6 +26,10 @@ class AIAnalyzer:
         """Generate a comprehensive AI report about the repository."""
         if not self.client:
             return {"error": "AI service not configured (GROQ_API_KEY missing)"}
+        if llm_cooldown.remaining():
+            # The quota all users share is used up: don't wait for a 429 of our own.
+            detail = shared_limit_error(llm_cooldown.remaining(), llm_cooldown.daily).detail
+            return {"error": f"Failed to generate AI report: {detail}"}
 
         # Build a condensed context for the report
         context = self._build_condensed_context()

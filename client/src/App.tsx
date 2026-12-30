@@ -153,6 +153,23 @@ function App() {
                       style={{ width: `${analysisState.progress}%` }}
                     ></div>
                   </div>
+                  {analysisState.queue && (
+                    <div className="mt-4 flex items-start gap-3 rounded-lg border border-[var(--border-color)] bg-[var(--bg-tertiary)] p-3" role="status">
+                      <span className="material-symbols-outlined text-primary-500">hourglass_top</span>
+                      <div className="text-sm">
+                        <p className="font-medium text-[var(--text-primary)]">
+                          {analysisState.queue.position === 1
+                            ? 'You are next in line'
+                            : `You are #${analysisState.queue.position} in line`}
+                        </p>
+                        <p className="text-[var(--text-secondary)]">
+                          The server is analyzing {analysisState.queue.running} other{' '}
+                          {analysisState.queue.running === 1 ? 'repository' : 'repositories'} right now.
+                          Yours starts automatically when one finishes; keep this tab open.
+                        </p>
+                      </div>
+                    </div>
+                  )}
                   <div className="mt-4 max-h-32 overflow-y-auto text-xs text-[var(--text-muted)] space-y-1">
                     {analysisState.events.slice(0, 5).map((ev, i) => (
                       <div key={i}>{ev.startsWith('⚠') ? ev : `✓ ${ev}`}</div>

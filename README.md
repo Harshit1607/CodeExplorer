@@ -40,6 +40,11 @@ The repository is the only source of truth. Static analysis comes from real pars
 - Per-client rate limits, a cap on concurrent analyses, a repository size cap, a clone timeout, a request body limit and a CORS allow-list. Analyses nobody is watching any more are cancelled. See [docs/TechSpecs.md §9](docs/TechSpecs.md#9-rate-limiting--abuse-protection).
 - git never uses the server's own credentials, so without a token only public repositories can be analyzed (and cached).
 
+### Several people at once
+- **A waiting line instead of "try again later".** When every analysis slot is busy, new analyses wait in line and the page shows each person's position. They start automatically.
+- **One run per commit.** People who open the same repository while it is being analyzed get that run's progress and results instead of a second clone, parse and embedding.
+- **Responsive while busy.** All analyses share one small thread pool, search is about 10x cheaper, and big cached analyses load without freezing other requests, so chat, search and status stay fast while analyses run. When the shared Groq quota is used up, chat says so at once, with the time to wait.
+
 ---
 
 ## How it works
@@ -64,8 +69,8 @@ The repository is the only source of truth. Static analysis comes from real pars
 ```
 
 1. The client opens an SSE connection to `GET /api/analyze/stream?repo=<github url>`. The URL is normalized to `https://github.com/<owner>/<repo>`. With an access token (private repositories), the client first sends the URL and token to `POST /api/analyze/start`, which starts the analysis and returns its session id; the SSE connection then follows that session.
-2. The server looks up the current commit with `git ls-remote`. If `owner/repo@commit` is cached, the stored results are replayed and the search index is rebuilt from cached embeddings. Analyses made with a token skip this step.
-3. Otherwise it fetches GitHub metadata, shallow-clones the repository into a temporary directory (progress streamed live), and scans files in parallel (`ThreadPoolExecutor`), streaming file metrics, the file tree and languages.
+2. The server looks up the current commit with `git ls-remote`. If `owner/repo@commit` is cached, the stored results are replayed and the search index is rebuilt from cached embeddings. If someone else is analyzing that commit right now, their run is shown instead. Analyses made with a token skip this step and are never shared.
+3. Otherwise it fetches GitHub metadata, waits for a free analysis slot if all are busy (streaming its place in line), shallow-clones the repository into a temporary directory (progress streamed live), and scans files on a thread pool shared by all analyses, streaming file metrics, the file tree and languages.
 4. Deep analysis then produces key files, frameworks/databases/dependencies, the file dependency graph, the call graph, the architecture diagram and the Quick Start commands.
 5. Meanwhile the code is chunked along symbols and embedded locally. The AI report waits for that index, up to `AI_REPORT_INDEX_WAIT_SECONDS`, then is written from retrieved excerpts.
 6. The clone is deleted. Sessions live in memory with a TTL, so chat, search and call-graph queries reuse the server-side data. The finished analysis is written to the cache, unless it was made with a token.
@@ -137,6 +142,9 @@ Server settings are read from `server/.env`. [`server/.env.example`](server/.env
 | `CORS_ALLOWED_ORIGINS` | *(localhost only)* | Comma-separated browser origins allowed to call the API |
 | `RATE_LIMIT_ENABLED` | `true` | Per-client limits (`RATE_LIMIT_ANALYZE`, `RATE_LIMIT_CHAT`, `RATE_LIMIT_SEARCH`) |
 | `RATE_LIMIT_PROXY_HOPS` | `0` | Set to the number of trusted reverse proxies in front of the server |
+| `MAX_CONCURRENT_ANALYSES` / `MAX_QUEUED_ANALYSES` | `3` / `10` | Analyses running at once; further ones wait in line (people see their position) up to the second number, then are refused |
+| `ANALYSIS_WORKERS` | `2` | Threads for analysis CPU work, shared by all running analyses (more don't help: parsing holds Python's interpreter lock) |
+| `GROQ_MAX_RETRIES` | `0` | Retries of failed Groq requests. With `0`, a used-up shared quota is reported at once ("try again in N s") instead of each person waiting out the retries |
 | `MAX_REPO_SIZE_MB` / `CLONE_TIMEOUT_SECONDS` | `1500` / `300` | Refuse huge repositories; kill slow clones |
 | `ANALYSIS_CACHE_ENABLED` / `ANALYSIS_CACHE_DIR` / `ANALYSIS_CACHE_MAX_MB` | `true` / `server/.cache/analysis` / `2048` | The `owner/repo@commit` cache |
 | `VECTOR_SEARCH_ENABLED` / `MAX_INDEX_CHUNKS` | `true` / `10000` | Local embedding index and its size bound |
@@ -161,6 +169,14 @@ The pytest suite (`server/tests/`) covers:
 - GitHub URL normalization
 - security and server guards (CORS, body limits, rate limits, size caps, clone handling)
 - private repositories (the token never reaches URLs, logs, events or git config; private analyses never reach the cache; the tokenless flow is unchanged)
+- several people at once (waiting line, shared runs of the same commit, shared thread pool, shared AI quota), plus a small run of the load harness
+
+To see how the server copes with several people at once, run the load harness. It starts the real server with local fixture repositories, a fake embedding model and a mock Groq (no network or API key needed), simulates people starting analyses, using chat and search, and opening the same repository at the same time, then reports refusals, queue positions, latency, event-loop lag, duplicated work and thread/memory peaks:
+
+```bash
+cd server
+python -m loadtest.harness          # --quick for a smoke run, --help for sizes
+```
 
 For the client, `npm run lint` runs ESLint and `npm run build` type-checks and bundles into `client/dist/`.
 

@@ -25,6 +25,13 @@ clone URL, on the command line or in the clone's .git/config. Every git command 
 the server's own credentials (credential helpers, askpass), so without a token only public
 repositories are reachable, and only those reach the cache.
 
+Several people at once:
+- When another session is analyzing the same `owner/repo@sha` right now, this session shows
+  that run (its events are relayed, its results shared) instead of repeating it.
+- A fresh run waits for one of MAX_CONCURRENT_ANALYSES slots before cloning (analysis_queue.py),
+  streaming `queued` events with its position meanwhile.
+- Blocking CPU work of every analysis shares one pool of ANALYSIS_WORKERS threads.
+
 The call graph is not streamed (tens of MB on big repos): `call_graph` carries a summary and
 the client queries /api/callgraph/... for the parts it shows.
 """
@@ -50,6 +57,7 @@ from git import Repo, RemoteProgress
 from app.core import config
 from app.services.ai_analyzer import AIAnalyzer
 from app.services.analysis_cache import analysis_key, get_cache
+from app.services.analysis_queue import QueueFull, analysis_queue, busy_message
 from app.services.call_graph_query import CallGraphQuery
 from app.services.code_analyzer import CodeAnalyzer
 from app.services.code_chunker import CodeChunk, CodeChunker
@@ -61,10 +69,10 @@ from app.services.report_grounding import build_report_grounding
 from app.services.vector_index import VectorIndex
 
 # Progress events where only the latest one matters: a reconnect replays just that one.
-_COALESCED_EVENTS = {"clone_progress", "search_index_progress"}
+_COALESCED_EVENTS = {"clone_progress", "search_index_progress", "queued"}
 # Events that describe this run rather than the repository: never stored in the cache.
 _RUN_ONLY_EVENTS = {"clone_progress", "search_index_progress", "search_index_ready",
-                    "analysis_complete", "error"}
+                    "analysis_complete", "error", "queued", "shared_run"}
 _RUN_ONLY_WARNING_STAGES = {"Cloning", "Indexing"}
 CACHE_FORMAT = 1
 
@@ -79,6 +87,24 @@ class _LiveAnalysis:
 
 # analysis key -> live analysis; an entry disappears with the last session holding it.
 _live_analyses: "weakref.WeakValueDictionary[str, _LiveAnalysis]" = weakref.WeakValueDictionary()
+
+# analysis key -> the session analyzing (or replaying) that commit right now, until its run ends.
+_in_flight: Dict[str, "StreamingPipeline"] = {}
+# What _load_cached returns after showing another session's run of the same commit.
+_SHARED_RUN = object()
+
+_executor: Optional[ThreadPoolExecutor] = None
+_executor_lock = threading.Lock()
+
+
+def analysis_executor() -> ThreadPoolExecutor:
+    """The thread pool every analysis runs its CPU-bound steps on (ANALYSIS_WORKERS threads)."""
+    global _executor
+    with _executor_lock:
+        if _executor is None:
+            _executor = ThreadPoolExecutor(max_workers=max(1, config.ANALYSIS_WORKERS),
+                                           thread_name_prefix="analysis")
+        return _executor
 
 HEARTBEAT = ": heartbeat\n\n"
 # How long an analysis started by POST /api/analyze/start waits for its first viewer (at least).
@@ -238,14 +264,17 @@ class StreamingPipeline:
 
         self.analyzer = CodeAnalyzer(self.repo_path)
         self.vector_index = VectorIndex()
-        self.executor = ThreadPoolExecutor(max_workers=config.ANALYSIS_WORKERS,
-                                           thread_name_prefix=f"pipeline-{self.repo_id[:8]}")
 
         self.history: List[str] = []
         self._coalesced_at: Dict[str, int] = {}   # event -> its slot in history
         # Repository-level events, kept (by reference) for the analysis cache.
         self._replayable: List[Tuple[str, str, int, Any]] = []
         self.clients: Set[asyncio.Queue] = set()
+        # Sessions of the same commit showing this run (see _follow); they keep it alive too.
+        self.followers: Set[asyncio.Queue] = set()
+        self._in_flight_key: Optional[str] = None
+        self._leader: Optional["StreamingPipeline"] = None   # the run this session shows, if any
+        self._queue_position: Optional[int] = None
         self.progress = 0
         self.is_done = False
         self.repo_meta: Dict[str, Any] = {"url": self.repo_url, "name": self.repo_url.split("/")[-1]}
@@ -287,7 +316,15 @@ class StreamingPipeline:
     def unsubscribe(self, q: asyncio.Queue) -> None:
         self.clients.discard(q)
         self.touch()
-        if not self.clients and self.running and self._abandon_timer is None:
+        self._maybe_abandoned()
+
+    @property
+    def watched(self) -> bool:
+        """Someone still wants this run: a viewer, or another session showing it."""
+        return bool(self.clients or self.followers)
+
+    def _maybe_abandoned(self) -> None:
+        if not self.watched and self.running and self._abandon_timer is None:
             # Nobody is watching: cancel after a grace period unless a viewer (re)connects.
             loop = self.loop
             if loop is None or loop.is_closed():
@@ -296,14 +333,37 @@ class StreamingPipeline:
             loop.call_soon_threadsafe(self._arm_abandon_timer, grace)
 
     def _arm_abandon_timer(self, grace: float) -> None:
-        if self._abandon_timer is None and not self.clients and self.running:
+        if self._abandon_timer is None and not self.watched and self.running:
             self._abandon_timer = self.loop.call_later(grace, self._cancel_if_abandoned)
 
     def _cancel_if_abandoned(self) -> None:
         self._abandon_timer = None
-        if not self.clients and self.running:
+        if not self.watched and self.running:
             print(f"[{self.repo_id}] no viewers left; cancelling analysis")
             self.cancel()
+
+    def leave(self) -> None:
+        """The client that started this run moved on to another analysis: cancel it, unless other
+        sessions show it; then it goes on for them and stops counting against that client."""
+        if self.followers:
+            self.client_key = None
+        else:
+            self.cancel()
+
+    def follow(self) -> Tuple[List[Tuple[Optional[str], str]], asyncio.Queue]:
+        """Like subscribe(), for another session relaying this run: a snapshot of (event, message)
+        (event is None where it doesn't matter) and a queue of (event, message, terminal)."""
+        q: asyncio.Queue = asyncio.Queue()
+        self.followers.add(q)
+        if self._abandon_timer:
+            self._abandon_timer.cancel()
+            self._abandon_timer = None
+        slots = {i: event for event, i in self._coalesced_at.items()}
+        return [(slots.get(i), msg) for i, msg in enumerate(self.history)], q
+
+    def unfollow(self, q: asyncio.Queue) -> None:
+        self.followers.discard(q)
+        self._maybe_abandoned()
 
     # ------------------------------------------------------------- lifecycle
     @property
@@ -334,16 +394,22 @@ class StreamingPipeline:
             self.progress = max(self.progress, min(progress, 100))
         data = data if data is not None else {}
         msg = format_sse(event, stage, self.progress, data)
+        if event not in _RUN_ONLY_EVENTS and not (event == "warning" and stage in _RUN_ONLY_WARNING_STAGES):
+            self._replayable.append((event, stage, self.progress, data))
+        self._publish(event, msg, terminal)
+
+    def _publish(self, event: Optional[str], msg: str, terminal: bool = False) -> None:
+        """Add a formatted event to the history and send it to viewers and followers."""
         if event in _COALESCED_EVENTS and event in self._coalesced_at:
             self.history[self._coalesced_at[event]] = msg
         else:
             if event in _COALESCED_EVENTS:
                 self._coalesced_at[event] = len(self.history)
             self.history.append(msg)
-        if event not in _RUN_ONLY_EVENTS and not (event == "warning" and stage in _RUN_ONLY_WARNING_STAGES):
-            self._replayable.append((event, stage, self.progress, data))
         for q in list(self.clients):
             q.put_nowait((msg, terminal))
+        for q in list(self.followers):
+            q.put_nowait((event, msg, terminal))
 
     def emit_threadsafe(self, *args, **kwargs) -> None:
         if self.loop:
@@ -376,7 +442,9 @@ class StreamingPipeline:
             self._arm_abandon_timer(max(config.ANALYSIS_ABANDON_GRACE_SECONDS, _FIRST_VIEWER_GRACE_SECONDS))
 
     async def _in_thread(self, fn, *args):
-        return await self.loop.run_in_executor(self.executor, fn, *args)
+        """Run CPU-bound work on the shared analysis pool (waits on git or the network go to
+        asyncio.to_thread, so they never hold a worker the CPU work needs)."""
+        return await self.loop.run_in_executor(analysis_executor(), fn, *args)
 
     def call_graph_query(self) -> Optional[CallGraphQuery]:
         """Query view of the finished call graph (None until the call graph stage is done)."""
@@ -399,13 +467,16 @@ class StreamingPipeline:
             else:
                 self.emit("clone_progress", "Cloning", 1, {"phase": "Checking for a cached analysis"})
                 cached = await self._load_cached()
-            if cached:
+            if cached is _SHARED_RUN:
+                store = None   # another session's run of this commit was shown; it caches the result
+            elif cached:
                 store = await self._replay_cached(cached)
             else:
                 store = None if self.authenticated else self._store_in_cache
                 # Metadata first: its size decides whether the repository may be cloned at all.
                 await self._fetch_repo_meta()
                 self._check_repo_size()
+                await self._wait_for_slot()
                 await self._clone_repo()
                 self._drop_token()
                 await self._scan_files()
@@ -414,6 +485,8 @@ class StreamingPipeline:
                 await self._run_deep_analysis()
                 await self._generate_ai_report(self._report_input(), index_task)
                 await index_task
+                # Later sessions of this commit start from memory now, not after the cache write.
+                self._share(self._cache_payload())
 
             self.emit("analysis_complete", "Complete", 100, {
                 "message": "All done",
@@ -440,12 +513,16 @@ class StreamingPipeline:
         finally:
             self._drop_token()
             self.is_done = True
+            analysis_queue.release(self)   # the next analysis in line may start
+            if self._in_flight_key and _in_flight.get(self._in_flight_key) is self:
+                del _in_flight[self._in_flight_key]
             self.touch()
             if self._abandon_timer:
                 self._abandon_timer.cancel()
                 self._abandon_timer = None
             self.chunks = []
-            self.analyzer._file_contents.clear()
+            if self._leader is None:   # the analyzer of a run it showed is not its to clear
+                self.analyzer._file_contents.clear()
             await asyncio.to_thread(remove_tree, self.repo_path)
             if save:
                 try:
@@ -454,7 +531,6 @@ class StreamingPipeline:
                     print(f"[{self.repo_id}] caching failed: {e!r}")
             self._replayable = []  # only needed to fill the cache
             self._cache_chunks = []
-            self.executor.shutdown(wait=False, cancel_futures=True)
 
     # ---------------------------------------------------------- stage 1: clone
     def _owner_and_name(self) -> Optional[Tuple[str, str]]:
@@ -523,12 +599,28 @@ class StreamingPipeline:
             raise PipelineError(f"Repository is too large to analyze ({size_kb / 1024:,.0f} MB; "
                                 f"this server's limit is {limit_mb:,} MB).")
 
+    async def _wait_for_slot(self) -> None:
+        """Wait for one of the MAX_CONCURRENT_ANALYSES slots, streaming the place in line."""
+        def on_position(position: int, waiting: int, running: int) -> None:
+            if position != self._queue_position:
+                self._queue_position = position
+                self.emit("queued", "Queued", None, {"position": position, "waiting": waiting,
+                                                      "running": running, "slots": analysis_queue.limit()})
+
+        try:
+            await analysis_queue.acquire(self, on_position)
+        except QueueFull:
+            raise PipelineError(busy_message())
+        if self._queue_position is not None:
+            self._queue_position = None
+            self.emit("clone_progress", "Cloning", None, {"phase": "Your turn: starting the analysis"})
+
     async def _clone_repo(self) -> None:
         self.emit("clone_progress", "Cloning", 3, {"phase": "Starting clone"})
 
         progress = _CloneProgress(self)
         try:
-            branch = await self._in_thread(self._run_clone, progress)
+            branch = await asyncio.to_thread(self._run_clone, progress)
         except (PipelineError, PipelineCancelled):
             raise
         except Exception as e:
@@ -880,10 +972,20 @@ class StreamingPipeline:
         cache = self._cache()
         if cache is None:
             return None
-        sha = await self._in_thread(self._ls_remote_head)
+        sha = await asyncio.to_thread(self._ls_remote_head)
         if not sha:
             return None  # unreachable or private: the clone reports the real error
         key = analysis_key(self.repo_url, sha)
+        leader = _in_flight.get(key)
+        if leader is not None and leader is not self and leader.running:
+            # Someone else is analyzing this commit right now: show their run.
+            self.commit_sha = sha
+            await self._follow(leader)
+            return _SHARED_RUN
+        # Until it ends, later sessions of this commit show this session's run (or replay); after
+        # that they find its result in memory (_live_analyses) or in the cache.
+        _in_flight[key] = self
+        self._in_flight_key = key
         live = _live_analyses.get(key)
         if live is not None:
             # Another session shows this commit right now: share its data instead of a copy.
@@ -895,6 +997,42 @@ class StreamingPipeline:
             return None
         self.commit_sha = sha
         return payload
+
+    async def _follow(self, leader: "StreamingPipeline") -> None:
+        """Show `leader`'s run of the same commit instead of repeating it: relay its events as
+        they happen and share its results (chat, search and the call graph work on them). Ends
+        when the leader's run does; its failure fails this session with the same message."""
+        self._leader = leader
+        snapshot, q = leader.follow()
+        try:
+            self._adopt(leader)
+            self.emit("shared_run", "Cloning", None, {
+                "message": "Someone else started analyzing this commit moments ago: showing that "
+                           "analysis instead of running it twice."})
+            for event, msg in snapshot:
+                self._publish(event, msg)
+            while True:
+                event, msg, terminal = await q.get()
+                self.progress = max(self.progress, leader.progress)
+                if terminal:
+                    break
+                self._publish(event, msg)
+        finally:
+            leader.unfollow(q)
+        self._adopt(leader)   # a replay replaces the leader's results: take the final ones
+        if event != "analysis_complete":
+            data = json.loads(msg[len("data: "):]).get("data") or {}
+            raise PipelineError(data.get("message") or INTERNAL_ERROR_MESSAGE)
+
+    def _adopt(self, leader: "StreamingPipeline") -> None:
+        """Share the leader's results (live objects: they fill in as its run goes on)."""
+        self.analyzer = leader.analyzer
+        self.results = leader.results
+        self.vector_index = leader.vector_index
+        self.repo_meta = leader.repo_meta
+        self.warnings = leader.warnings
+        self.from_cache = leader.from_cache
+        self.progress = max(self.progress, leader.progress)
 
     async def _replay_cached(self, payload: Dict[str, Any]):
         """Serve a cached analysis of the same commit: replay events, rebuild the index.
@@ -917,7 +1055,9 @@ class StreamingPipeline:
             self._chunks_ready.set()
             self.emit("search_index_ready", "Indexing", None, self.vector_index.info())
         else:
-            chunks = [CodeChunk(**c) for c in payload.get("chunks") or []]
+            stored = payload.get("chunks") or []
+            # Tens of thousands of objects on a big repository: off the event loop.
+            chunks = await self._in_thread(lambda: [CodeChunk(**c) for c in stored])
             self.vector_index.skipped_files = payload.get("index_skipped_files", 0)
             index_task = asyncio.create_task(self._build_search_index(chunks))
 
@@ -948,13 +1088,9 @@ class StreamingPipeline:
         self._live = _LiveAnalysis({**payload, "chunks": []}, self.vector_index)
         _live_analyses[analysis_key(self.repo_url, self.commit_sha)] = self._live
 
-    def _store_in_cache(self) -> None:
-        """Save a finished analysis for the next request of this commit (blocking)."""
-        cache = self._cache()
-        if cache is None or not self.commit_sha:
-            return
-        t = time.time()
-        payload = {
+    def _cache_payload(self) -> Dict[str, Any]:
+        """The finished analysis as the cache stores it, without its chunks (the index holds them)."""
+        return {
             "format": CACHE_FORMAT,
             "repo_url": self.repo_url,
             "commit": self.commit_sha,
@@ -964,11 +1100,17 @@ class StreamingPipeline:
             "results": self.results,
             "files": self.analyzer.files,
             "found_routes": self.analyzer.found_routes,   # the AI report's grounding needs them
-            "chunks": [c.to_dict() for c in self._cache_chunks],
             "index_skipped_files": self.vector_index.skipped_files,
         }
+
+    def _store_in_cache(self) -> None:
+        """Save a finished analysis for the next request of this commit (blocking)."""
+        cache = self._cache()
+        if cache is None or not self.commit_sha:
+            return
+        t = time.time()
+        payload = {**self._cache_payload(), "chunks": [c.to_dict() for c in self._cache_chunks]}
         cache.put_analysis(analysis_key(self.repo_url, self.commit_sha), self.repo_url, self.commit_sha, payload)
-        self._share(payload)
         print(f"[{self.repo_id}] cached {self.repo_url}@{self.commit_sha[:12]} in {time.time() - t:.1f}s", flush=True)
 
     def _store_ai_report(self) -> None:

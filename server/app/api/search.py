@@ -68,7 +68,7 @@ def search(data: SearchRequest):
 
 
 @router.get("/search/status")
-def search_status(session_id: str):
+async def search_status(session_id: str):
     pipeline = sessions.get(session_id)
     if not pipeline:
         raise HTTPException(status_code=404, detail="Session not found or expired")

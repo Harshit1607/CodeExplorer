@@ -254,6 +254,9 @@ class _FakePipeline:
     def cancel(self):
         self.cancelled = True
 
+    def leave(self):
+        self.cancel()
+
     def touch(self):
         pass
 

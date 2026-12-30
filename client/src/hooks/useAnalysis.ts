@@ -10,6 +10,14 @@ export interface SearchIndexState {
   error?: string | null;
 }
 
+/** Place in line while every analysis slot on the server is busy (null once the analysis runs). */
+export interface QueueState {
+  position: number;
+  waiting: number;
+  running: number;
+  slots: number;
+}
+
 export interface AnalysisState {
   sessionId: string | null;
   repoMeta: any;
@@ -30,6 +38,7 @@ export interface AnalysisState {
   keyFiles: any[];
   entryPoints: any[];
   searchIndex: SearchIndexState;
+  queue: QueueState | null;
   warnings: string[];
   progress: number;
   stage: string;
@@ -56,6 +65,7 @@ const initialState = (): AnalysisState => ({
   keyFiles: [],
   entryPoints: [],
   searchIndex: { status: 'idle', searchable: false, indexed: 0, total: 0 },
+  queue: null,
   warnings: [],
   progress: 0,
   stage: '',
@@ -86,6 +96,8 @@ function describe(eventName: string, data: any): string | null {
     case 'ai_report_started':
       return data.waiting_for_index ? 'Writing AI report (waiting for the code index)' : 'Writing AI report';
     case 'ai_report_ready': return 'AI report ready';
+    case 'queued': return `Server busy: waiting in line (#${data.position})`;
+    case 'shared_run': return 'Joined an analysis of this commit someone else started';
     case 'analysis_complete':
       return data.cached
         ? `Loaded the cached analysis of commit ${String(data.commit || '').slice(0, 7)}`
@@ -179,9 +191,12 @@ export function useAnalysis() {
         const line = describe(eventName, data);
         const next: AnalysisState = {
           ...s,
-          stage: eventName === 'clone_progress' && data.phase ? `${stage}: ${data.phase}` : stage,
+          stage: eventName === 'clone_progress' && data.phase ? `${stage}: ${data.phase}`
+            : eventName === 'queued' ? `Waiting in line: #${data.position}` : stage,
           progress: Math.max(s.progress, progress ?? 0),
           events: line ? [line, ...s.events].slice(0, 50) : s.events,
+          // Any later event means the analysis has left the line.
+          queue: eventName === 'queued' ? data : null,
         };
 
         switch (eventName) {
