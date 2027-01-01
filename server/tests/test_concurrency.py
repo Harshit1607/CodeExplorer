@@ -117,6 +117,32 @@ def test_analyses_beyond_the_limit_wait_in_line_and_see_their_position(monkeypat
     assert analysis_queue.running == 0 and analysis_queue.waiting == 0
 
 
+def test_started_waiter_does_not_replay_stale_queue_state(monkeypatch):
+    monkeypatch.setattr(config, "MAX_CONCURRENT_ANALYSES", 1)
+    monkeypatch.setattr(config, "MAX_QUEUED_ANALYSES", 1)
+
+    async def scenario():
+        blocker = object()
+        analysis_queue._running = {blocker}
+        pipeline = StreamingPipeline(REPO, str(uuid.uuid4()))
+        pipeline.emit("clone_progress", "Cloning", 1, {"phase": "Checking"})
+        pipeline.emit("repo_meta", "Cloning", 2, {"name": "demo"})
+        waiter = asyncio.create_task(pipeline._wait_for_slot())
+        await asyncio.sleep(0)
+        waiting_history, _ = pipeline.subscribe()
+        analysis_queue.release(blocker)
+        await waiter
+        started_history, _ = pipeline.subscribe()
+        analysis_queue.release(pipeline)
+        return waiting_history, started_history
+
+    waiting, started = asyncio.run(scenario())
+    waiting_events = [json.loads(raw[len("data: "):])["event"] for raw in waiting]
+    started_events = [json.loads(raw[len("data: "):])["event"] for raw in started]
+    assert waiting_events == ["clone_progress", "repo_meta", "queued"]
+    assert started_events == ["clone_progress", "repo_meta"]
+
+
 def test_an_abandoned_analysis_leaves_the_line(monkeypatch):
     monkeypatch.setattr(config, "MAX_CONCURRENT_ANALYSES", 1)
     monkeypatch.setattr(config, "ANALYSIS_ABANDON_GRACE_SECONDS", 0)
@@ -233,19 +259,37 @@ def test_a_run_that_finds_the_line_full_is_refused_then(monkeypatch):
     assert last["data"]["retry_after"] == analyze_api.BUSY_RETRY_SECONDS
 
 
-def test_rate_limiter_refund_removes_only_the_latest_hit():
+def test_rate_limiter_refund_removes_the_exact_hit():
     clock = [100.0]
     limiter_for_test = RateLimiter(clock=lambda: clock[0])
     limits = parse_limits("1/minute")
 
-    assert limiter_for_test.hit("analyze", "client", limits) is None
+    allowed, stamp = limiter_for_test.reserve("analyze", "client", limits)
+    assert allowed is None and stamp == 100.0
     assert limiter_for_test.hit("analyze", "client", limits) is not None
-    limiter_for_test.refund("analyze", "client")
+    limiter_for_test.refund("analyze", "client", stamp)
     assert limiter_for_test.hit("analyze", "client", limits) is None
     assert limiter_for_test.hit("analyze", "client", limits) is not None
 
-    limiter_for_test.refund("analyze", "other-client")
+    limiter_for_test.refund("analyze", "other-client", None)
     assert limiter_for_test.hit("analyze", "other-client", limits) is None
+
+
+def test_rate_limiter_refund_does_not_remove_a_later_successful_hit():
+    clock = [100.0]
+    limiter_for_test = RateLimiter(clock=lambda: clock[0])
+    limits = parse_limits("2/minute")
+
+    _, stamp_a = limiter_for_test.reserve("analyze", "client", limits)
+    clock[0] = 110.0
+    _, stamp_b = limiter_for_test.reserve("analyze", "client", limits)
+    limiter_for_test.refund("analyze", "client", stamp_a)
+    assert stamp_b == 110.0
+
+    clock[0] = 159.0
+    assert limiter_for_test.hit("analyze", "client", limits) is None
+    clock[0] = 161.0
+    assert limiter_for_test.hit("analyze", "client", limits) is not None
 
 
 def test_busy_fresh_runs_refund_analyze_quota(local_repo, monkeypatch):

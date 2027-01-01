@@ -6,7 +6,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from app.core import config
 from app.core.cors import origin_allowed
-from app.core.rate_limit import check as rate_check, client_key, too_many_message
+from app.core.rate_limit import client_key, reserve as reserve_rate, too_many_message
 from app.services.analysis_queue import BUSY_RETRY_SECONDS, analysis_queue, busy_message
 from app.services.streaming_pipeline import StreamingPipeline, HEARTBEAT, format_sse
 from app.services.session_store import sessions
@@ -108,7 +108,7 @@ async def _start_new(request: Request, repo: str, session_id: str,
     # run without taking a slot. Token analyses always need a fresh run, so POST checks here.
     if reject_when_queue_full and analysis_queue.full():
         raise _Refused(busy_message(), BUSY_RETRY_SECONDS)
-    retry_after = rate_check("analyze", request)
+    retry_after, rate_stamp = reserve_rate("analyze", request)
     if retry_after is not None:
         raise _Refused(too_many_message("analyze", retry_after), retry_after)
 
@@ -117,6 +117,7 @@ async def _start_new(request: Request, repo: str, session_id: str,
     else:
         pipeline = StreamingPipeline(repo, session_id)
     pipeline.client_key = client
+    pipeline.rate_stamp = rate_stamp
     sessions.add(session_id, pipeline)
     pipeline.start()
     print(f"Started new session: {session_id}" + (" (with a GitHub token)" if github_token else ""))

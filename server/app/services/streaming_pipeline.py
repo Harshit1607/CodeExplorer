@@ -294,6 +294,7 @@ class StreamingPipeline:
         self.last_access = time.time()
         self.loop: Optional[asyncio.AbstractEventLoop] = None
         self.client_key: Optional[str] = None   # who started it (per-client limit)
+        self.rate_stamp: Optional[float] = None  # analyze hit reserved for this pipeline
         self.cancelled = False
         self._task: Optional[asyncio.Task] = None
         self._cache_persisted = asyncio.Event()
@@ -399,6 +400,15 @@ class StreamingPipeline:
         if event not in _RUN_ONLY_EVENTS and not (event == "warning" and stage in _RUN_ONLY_WARNING_STAGES):
             self._replayable.append((event, stage, self.progress, data))
         self._publish(event, msg, terminal)
+
+    def _remove_coalesced(self, event: str) -> None:
+        index = self._coalesced_at.pop(event, None)
+        if index is None:
+            return
+        self.history.pop(index)
+        for name, slot in self._coalesced_at.items():
+            if slot > index:
+                self._coalesced_at[name] = slot - 1
 
     def _publish(self, event: Optional[str], msg: str, terminal: bool = False) -> None:
         """Add a formatted event to the history and send it to viewers and followers."""
@@ -509,7 +519,8 @@ class StreamingPipeline:
         except QueueFull:
             if index_task and not index_task.done():
                 index_task.cancel()
-            refund_rate_limit("analyze", self.client_key)
+            refund_rate_limit("analyze", self.client_key, self.rate_stamp)
+            self.rate_stamp = None
             self.emit("error", "Pipeline", None,
                       {"message": busy_message(), "fatal": True,
                        "rate_limited": True, "retry_after": BUSY_RETRY_SECONDS}, terminal=True)
@@ -621,6 +632,7 @@ class StreamingPipeline:
 
         await analysis_queue.acquire(self, on_position)
         if self._queue_position is not None:
+            self._remove_coalesced("queued")
             self._queue_position = None
             self.emit("clone_progress", "Cloning", None, {"phase": "Your turn: starting the analysis"})
 
