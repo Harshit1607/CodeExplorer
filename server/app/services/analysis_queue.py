@@ -13,6 +13,8 @@ from typing import Callable, List, Optional, Set, Tuple
 
 from app.core import config
 
+BUSY_RETRY_SECONDS = 60
+
 # (position in line starting at 1, people waiting, analyses running)
 PositionCallback = Callable[[int, int, int], None]
 

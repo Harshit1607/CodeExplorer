@@ -57,7 +57,7 @@ from git import Repo, RemoteProgress
 from app.core import config
 from app.services.ai_analyzer import AIAnalyzer
 from app.services.analysis_cache import analysis_key, get_cache
-from app.services.analysis_queue import QueueFull, analysis_queue, busy_message
+from app.services.analysis_queue import BUSY_RETRY_SECONDS, QueueFull, analysis_queue, busy_message
 from app.services.call_graph_query import CallGraphQuery
 from app.services.code_analyzer import CodeAnalyzer
 from app.services.code_chunker import CodeChunk, CodeChunker
@@ -295,6 +295,7 @@ class StreamingPipeline:
         self.client_key: Optional[str] = None   # who started it (per-client limit)
         self.cancelled = False
         self._task: Optional[asyncio.Task] = None
+        self._cache_persisted = asyncio.Event()
         self._abandon_timer: Optional[asyncio.TimerHandle] = None
         self._clone_proc: Optional[subprocess.Popen] = None
         self._clone_timed_out = False
@@ -504,6 +505,12 @@ class StreamingPipeline:
                 index_task.cancel()
             self.emit("error", "Pipeline", None,
                       {"message": "The analysis was cancelled.", "fatal": True}, terminal=True)
+        except QueueFull:
+            if index_task and not index_task.done():
+                index_task.cancel()
+            self.emit("error", "Pipeline", None,
+                      {"message": busy_message(), "fatal": True,
+                       "rate_limited": True, "retry_after": BUSY_RETRY_SECONDS}, terminal=True)
         except Exception as e:
             if index_task and not index_task.done():
                 index_task.cancel()
@@ -514,8 +521,6 @@ class StreamingPipeline:
             self._drop_token()
             self.is_done = True
             analysis_queue.release(self)   # the next analysis in line may start
-            if self._in_flight_key and _in_flight.get(self._in_flight_key) is self:
-                del _in_flight[self._in_flight_key]
             self.touch()
             if self._abandon_timer:
                 self._abandon_timer.cancel()
@@ -524,11 +529,16 @@ class StreamingPipeline:
             if self._leader is None:   # the analyzer of a run it showed is not its to clear
                 self.analyzer._file_contents.clear()
             await asyncio.to_thread(remove_tree, self.repo_path)
-            if save:
-                try:
-                    await asyncio.to_thread(save)
-                except Exception as e:
-                    print(f"[{self.repo_id}] caching failed: {e!r}")
+            try:
+                if save:
+                    try:
+                        await asyncio.to_thread(save)
+                    except Exception as e:
+                        print(f"[{self.repo_id}] caching failed: {e!r}")
+            finally:
+                self._cache_persisted.set()
+                if self._in_flight_key and _in_flight.get(self._in_flight_key) is self:
+                    del _in_flight[self._in_flight_key]
             self._replayable = []  # only needed to fill the cache
             self._cache_chunks = []
 
@@ -607,10 +617,7 @@ class StreamingPipeline:
                 self.emit("queued", "Queued", None, {"position": position, "waiting": waiting,
                                                       "running": running, "slots": analysis_queue.limit()})
 
-        try:
-            await analysis_queue.acquire(self, on_position)
-        except QueueFull:
-            raise PipelineError(busy_message())
+        await analysis_queue.acquire(self, on_position)
         if self._queue_position is not None:
             self._queue_position = None
             self.emit("clone_progress", "Cloning", None, {"phase": "Your turn: starting the analysis"})
@@ -977,11 +984,16 @@ class StreamingPipeline:
             return None  # unreachable or private: the clone reports the real error
         key = analysis_key(self.repo_url, sha)
         leader = _in_flight.get(key)
-        if leader is not None and leader is not self and leader.running:
-            # Someone else is analyzing this commit right now: show their run.
-            self.commit_sha = sha
-            await self._follow(leader)
-            return _SHARED_RUN
+        while leader is not None and leader is not self:
+            if leader.running:
+                # Someone else is analyzing this commit right now: show their run.
+                self.commit_sha = sha
+                await self._follow(leader)
+                return _SHARED_RUN
+            # The terminal event may already have been sent while its deferred cache write is
+            # still running; wait for that write, then perform the normal live/cache lookup.
+            await leader._cache_persisted.wait()
+            leader = _in_flight.get(key)
         # Until it ends, later sessions of this commit show this session's run (or replay); after
         # that they find its result in memory (_live_analyses) or in the cache.
         _in_flight[key] = self

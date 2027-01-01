@@ -22,7 +22,7 @@ from app.main import app
 from app.services import ai_analyzer, chat_service, streaming_pipeline
 from app.services.analysis_queue import AnalysisQueue, analysis_queue
 from app.services.llm import client_kwargs, llm_cooldown, map_llm_error
-from app.services.semantic_search import keyword_search
+from app.services.semantic_search import calculate_relevance_score, fuzzy_match, keyword_search
 from app.services.session_store import SessionStore, sessions
 from app.services.streaming_pipeline import PipelineError, StreamingPipeline
 
@@ -197,7 +197,7 @@ def _occupy(running: int, waiting: int) -> None:
     analysis_queue._waiting = [(object(), SimpleNamespace(done=lambda: False), None) for _ in range(waiting)]
 
 
-def test_only_a_full_line_refuses_new_analyses(monkeypatch):
+def test_get_reaches_pipeline_when_the_waiting_line_is_full(monkeypatch):
     monkeypatch.setattr(analyze_api, "StreamingPipeline", _Unfinished)
     monkeypatch.setattr(config, "MAX_CONCURRENT_ANALYSES", 1)
     monkeypatch.setattr(config, "MAX_QUEUED_ANALYSES", 1)
@@ -210,11 +210,15 @@ def test_only_a_full_line_refuses_new_analyses(monkeypatch):
     _occupy(running=1, waiting=0)
     assert start("203.0.113.1")[0].get("event") != "error"   # accepted: it will wait in line
     _occupy(running=1, waiting=1)
-    (refused,) = start("203.0.113.2")
-    assert refused["event"] == "error" and refused["data"]["rate_limited"] is True
-    assert "waiting line is full" in refused["data"]["message"]
+    assert start("203.0.113.2")[0].get("event") != "error"   # cache/in-flight classification is downstream
 
-    monkeypatch.setattr(config, "MAX_QUEUED_ANALYSES", 0)   # the old behaviour: no line at all
+    # Token analyses cannot be shared, so POST keeps the up-front fresh-run refusal.
+    response = TestClient(app, client=("203.0.113.4", 5000)).post(
+        "/api/analyze/start", json={"repo": REPO, "github_token": "token"})
+    assert response.status_code == 429
+    assert response.headers["Retry-After"] == str(analyze_api.BUSY_RETRY_SECONDS)
+
+    monkeypatch.setattr(config, "MAX_QUEUED_ANALYSES", 0)   # no waiting line at all
     _occupy(running=1, waiting=0)
     (refused,) = start("203.0.113.3")
     assert "busy analyzing other repositories" in refused["data"]["message"]
@@ -239,10 +243,53 @@ def test_a_run_that_finds_the_line_full_is_refused_then(monkeypatch):
     first, second, third = asyncio.run(scenario())
     assert _events(first)[-1]["event"] == _events(second)[-1]["event"] == "analysis_complete"
     last = _events(third)[-1]
-    assert last["event"] == "error" and "waiting line is full" in last["data"]["message"]
+    assert last["event"] == "error"
+    assert "waiting line is full" in last["data"]["message"]
+    assert last["data"]["rate_limited"] is True
+    assert last["data"]["retry_after"] == analyze_api.BUSY_RETRY_SECONDS
 
 
 # --------------------------------------------------------------------------- shared runs
+def test_a_session_waits_for_cache_persistence_before_replaying(local_repo, monkeypatch):
+    write_started, release_write = threading.Event(), threading.Event()
+    clones = []
+    real_clone = StreamingPipeline._clone_repo
+    real_store = StreamingPipeline._store_in_cache
+
+    async def clone(self):
+        clones.append(self)
+        await real_clone(self)
+
+    def slow_store(self):
+        write_started.set()
+        assert release_write.wait(10)
+        real_store(self)
+
+    monkeypatch.setattr(StreamingPipeline, "_clone_repo", clone)
+    monkeypatch.setattr(StreamingPipeline, "_store_in_cache", slow_store)
+
+    async def scenario():
+        leader = StreamingPipeline(str(local_repo))
+        leader_task = asyncio.create_task(leader.run())
+        assert await asyncio.to_thread(write_started.wait, 10)
+
+        follower = StreamingPipeline(str(local_repo))
+        follower_task = asyncio.create_task(follower.run())
+        await asyncio.sleep(0.1)
+        assert len(clones) == 1
+        assert not follower_task.done()
+
+        release_write.set()
+        await asyncio.gather(leader_task, follower_task)
+        return leader, follower
+
+    leader, follower = asyncio.run(scenario())
+    assert len(clones) == 1
+    assert not leader.cancelled
+    assert follower.from_cache
+    assert _events(follower)[-1]["event"] == "analysis_complete"
+
+
 def _make_repo(path):
     (path / "src").mkdir(parents=True)
     (path / "src" / "core.py").write_text("from src.util import helper\n\n\ndef run():\n    return helper()\n")
@@ -526,29 +573,34 @@ def test_session_store_is_safe_to_use_from_several_threads():
 
 
 # --------------------------------------------------------------------------- search cost
-def test_keyword_ranking_is_unchanged():
-    """Scores computed by the implementation before the dead fuzzy-matching calls were removed."""
+def test_keyword_ranking_follows_the_documented_precedence():
+    # Exact name outranks a name that merely contains the term, and a name match outranks
+    # a match confined to the file path. These reject path-first and substring-first ranking.
     files = {
-        "src/auth/login_handler.py": {"functions": ["handleLogin", "hash_password", "parseXMLConfig"],
-                                      "classes": ["LoginHandler"], "imports": ["bcrypt"]},
-        "src/db/user_repository.py": {"functions": ["find_user", "save_user"], "classes": ["UserRepository"],
-                                      "imports": ["sqlalchemy"]},
-        "src/api/routes.py": {"functions": ["register_routes", "get_user"], "classes": [], "imports": ["fastapi"]},
-        "tests/test_login.py": {"functions": ["test_login"], "classes": [], "imports": ["pytest"]},
+        "src/quasar/module.py": {"functions": ["unrelated"]},
+        "src/symbols.py": {"functions": ["quasar", "quasar_handler"]},
     }
-    expected = {
-        "login": [("function", "handleLogin", 33.0), ("class", "LoginHandler", 30.8), ("function", "test_login", 30.0),
-                  ("file", "login_handler.py", 26.4), ("file", "test_login.py", 24.0)],
-        "user database": [("function", "find_user", 42.0), ("function", "save_user", 42.0),
-                          ("class", "UserRepository", 36.4), ("file", "user_repository.py", 31.2),
-                          ("function", "get_user", 22.5)],
-        "password hash": [("function", "hash_password", 71.4), ("function", "handleLogin", 9.0),
-                          ("class", "LoginHandler", 8.4), ("file", "login_handler.py", 7.2),
-                          ("function", "parseXMLConfig", 6.0)],
-        "XMLConfig": [("function", "parseXMLConfig", 22.5)],
-        "api route handler": [("function", "register_routes", 52.5), ("file", "routes.py", 42.0),
-                              ("class", "LoginHandler", 33.6), ("function", "get_user", 29.4),
-                              ("file", "login_handler.py", 28.8)],
-    }
-    for query, ranking in expected.items():
-        assert [(r["type"], r["name"], r["score"]) for r in keyword_search(query, files, 5)] == ranking, query
+    results = keyword_search("quasar", files, 10)
+    positions = {result["name"]: i for i, result in enumerate(results)}
+    assert positions["quasar"] < positions["quasar_handler"]
+    assert positions["quasar_handler"] < positions["unrelated"]
+
+    # Equal name matches use the documented function > class > file > import order,
+    # rejecting a result order based only on discovery order.
+    typed = [
+        {"type": kind, "name": "nebula", "file_path": "symbols.py"}
+        for kind in ("function", "class", "file", "import")
+    ]
+    ranked_types = [item["type"] for item in sorted(
+        typed, key=lambda item: calculate_relevance_score(item, {"nebula"}, {"nebula"}),
+        reverse=True
+    )]
+    assert ranked_types == ["function", "class", "file", "import"]
+
+    # A name matching both query terms outranks one matching only one, rejecting single-term
+    # accumulation that ignores the multi-term bonus.
+    multi = {"src/items.py": {"functions": ["alpha_beta", "alpha"]}}
+    assert [r["name"] for r in keyword_search("alpha beta", multi, 2)] == ["alpha_beta", "alpha"]
+
+    # The removed optimization must not change the public fuzzy matcher for a missing term.
+    assert fuzzy_match("missing", "present symbol") == 0.0

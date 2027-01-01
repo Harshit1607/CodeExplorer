@@ -7,7 +7,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from app.core import config
 from app.core.cors import origin_allowed
 from app.core.rate_limit import check as rate_check, client_key, too_many_message
-from app.services.analysis_queue import analysis_queue, busy_message
+from app.services.analysis_queue import BUSY_RETRY_SECONDS, analysis_queue, busy_message
 from app.services.streaming_pipeline import StreamingPipeline, HEARTBEAT, format_sse
 from app.services.session_store import sessions
 from app.services.github_url import normalize_github_url
@@ -37,7 +37,6 @@ def _rejected_stream(message: str, retry_after: Optional[int] = None) -> Streami
 
 
 PER_CLIENT_RETRY_SECONDS = 10
-BUSY_RETRY_SECONDS = 60
 # How long a new request waits for the same client's previous stream to disconnect
 # (the browser closes the old stream right before opening the new one).
 _HANDOVER_WAIT_SECONDS = 2.0
@@ -97,16 +96,17 @@ class _Refused(Exception):
 
 
 async def _start_new(request: Request, repo: str, session_id: str,
-                     github_token: Optional[str] = None) -> StreamingPipeline:
+                     github_token: Optional[str] = None,
+                     reject_when_queue_full: bool = False) -> StreamingPipeline:
     """Start a new analysis, or raise _Refused."""
-    # Capacity checks (per client, then queue) come before the rate limit, so a
-    # "busy" rejection doesn't use up the client's quota.
+    # Per-client capacity comes before the rate limit, so a refusal doesn't use up the quota.
     client = client_key(request)
     if not await _make_room_for(client):
         raise _Refused("You already have an analysis running. Wait for it to finish, "
                        "or close it, before starting another.", PER_CLIENT_RETRY_SECONDS)
-    # Beyond the running slots, new analyses wait in line; refuse only when the line is full.
-    if analysis_queue.full():
+    # Anonymous GETs must reach the pipeline: it can replay a cache hit or follow an in-flight
+    # run without taking a slot. Token analyses always need a fresh run, so POST checks here.
+    if reject_when_queue_full and analysis_queue.full():
         raise _Refused(busy_message(), BUSY_RETRY_SECONDS)
     retry_after = rate_check("analyze", request)
     if retry_after is not None:
@@ -158,7 +158,8 @@ async def analyze_start(request: Request):
 
     session_id = str(uuid.uuid4())   # chosen by the server: unguessable by construction
     try:
-        pipeline = await _start_new(request, repo, session_id, github_token=token)
+        pipeline = await _start_new(request, repo, session_id, github_token=token,
+                                    reject_when_queue_full=True)
     except _Refused as r:
         return JSONResponse({"detail": r.message, "rate_limited": True, "retry_after": r.retry_after},
                             status_code=429, headers={"Retry-After": str(r.retry_after)})
