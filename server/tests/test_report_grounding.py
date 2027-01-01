@@ -20,6 +20,7 @@ from app.services.code_chunker import CodeChunker
 from app.services.doc_files import collect_doc_chunks
 from app.services.report_grounding import (ReportGrounding, build_report_grounding, check_citations,
                                            find_citations)
+from app.services.llm import llm_cooldown
 
 MINI_PROJECT = {
     "app/__init__.py": "",
@@ -427,3 +428,26 @@ def test_report_without_api_key_does_not_wait_for_the_index(monkeypatch, analyze
     assert elapsed < 5
     assert _events(pipeline, "ai_report_started") == []
     assert RecordingAnalyzer.instances[0].grounding is None
+
+
+def test_report_cooldown_skips_an_index_that_never_finishes(monkeypatch):
+    monkeypatch.setattr(streaming_pipeline, "groq_api_key", lambda: "test-key")
+    monkeypatch.setattr(ai_analyzer, "get_groq_client", lambda: object())
+    monkeypatch.setattr(config, "AI_REPORT_INDEX_WAIT_SECONDS", 60)
+    llm_cooldown.trip(120)
+    pipeline = streaming_pipeline.StreamingPipeline("https://github.com/a/b")
+
+    async def never_finishes():
+        await asyncio.Event().wait()
+
+    async def scenario():
+        index_task = asyncio.create_task(never_finishes())
+        try:
+            await asyncio.wait_for(pipeline._generate_ai_report({}, index_task), timeout=1)
+        finally:
+            index_task.cancel()
+            await asyncio.gather(index_task, return_exceptions=True)
+
+    asyncio.run(scenario())
+    ready = _events(pipeline, "ai_report_ready")[0]
+    assert "all users of this server share" in ready["error"]

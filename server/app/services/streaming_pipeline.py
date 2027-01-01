@@ -63,7 +63,7 @@ from app.services.code_analyzer import CodeAnalyzer
 from app.services.code_chunker import CodeChunk, CodeChunker
 from app.services.doc_files import collect_doc_chunks
 from app.services.fs_utils import remove_tree
-from app.services.llm import groq_api_key
+from app.services.llm import groq_api_key, llm_cooldown
 from app.services.path_filters import non_primary_reason
 from app.services.report_grounding import build_report_grounding
 from app.services.vector_index import VectorIndex
@@ -849,26 +849,33 @@ class StreamingPipeline:
         try:
             grounding = None
             if groq_api_key():  # without a key the report is an error message; don't wait for it
-                await self._chunks_ready.wait()  # chunking is quick; embedding is what takes time
-                waiting = index_task is not None and not index_task.done()
-                self.emit("ai_report_started", stage, 86, {
-                    "waiting_for_index": waiting,
-                    "max_wait_seconds": config.AI_REPORT_INDEX_WAIT_SECONDS,
-                })
-                if waiting:
-                    try:
-                        await asyncio.wait_for(asyncio.shield(index_task),
-                                               timeout=max(0, config.AI_REPORT_INDEX_WAIT_SECONDS))
-                    except asyncio.TimeoutError:
-                        pass  # use the partial index
-                    except Exception:
-                        pass  # the index task reports its own failure; ground on chunks alone
-                a = self.analyzer
-                grounding = await self._in_thread(lambda: build_report_grounding(
-                    self.chunks, self.vector_index, self.results.get("entry_points"),
-                    self.results.get("key_files"), a.found_routes, self.results.get("call_graph"),
-                    a.files, config.AI_REPORT_CODE_CHARS, self.results.get("frameworks"),
-                    self.results.get("databases")))
+                cooldown_active = bool(llm_cooldown.remaining())
+                if cooldown_active:
+                    self.emit("ai_report_started", stage, 86, {
+                        "waiting_for_index": False,
+                        "max_wait_seconds": config.AI_REPORT_INDEX_WAIT_SECONDS,
+                    })
+                else:
+                    await self._chunks_ready.wait()  # chunking is quick; embedding is what takes time
+                    waiting = index_task is not None and not index_task.done()
+                    self.emit("ai_report_started", stage, 86, {
+                        "waiting_for_index": waiting,
+                        "max_wait_seconds": config.AI_REPORT_INDEX_WAIT_SECONDS,
+                    })
+                    if waiting:
+                        try:
+                            await asyncio.wait_for(asyncio.shield(index_task),
+                                                   timeout=max(0, config.AI_REPORT_INDEX_WAIT_SECONDS))
+                        except asyncio.TimeoutError:
+                            pass  # use the partial index
+                        except Exception:
+                            pass  # the index task reports its own failure; ground on chunks alone
+                    a = self.analyzer
+                    grounding = await self._in_thread(lambda: build_report_grounding(
+                        self.chunks, self.vector_index, self.results.get("entry_points"),
+                        self.results.get("key_files"), a.found_routes, self.results.get("call_graph"),
+                        a.files, config.AI_REPORT_CODE_CHARS, self.results.get("frameworks"),
+                        self.results.get("databases")))
             report = await AIAnalyzer(report_input, grounding).generate_report()
         except Exception as e:
             print(f"[{self.repo_id}] AI report failed: {e!r}")

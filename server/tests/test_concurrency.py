@@ -568,8 +568,25 @@ def test_keyword_ranking_follows_the_documented_precedence():
     results = keyword_search("quasar", files, 10)
     positions = {result["name"]: i for i, result in enumerate(results)}
     assert positions["quasar"] < positions["quasarhandler"]
-    assert positions["quasarhandler"] < positions["quasar_word"]
+    assert positions["quasar"] < positions["quasar_word"]
+    assert positions["quasarhandler"] < positions["unrelated"]
     assert positions["quasar_word"] < positions["unrelated"]
+
+    # A word-plus-path match outranks a substring-only name match, as the public scorer's
+    # name and path bonuses require.
+    foo_files = {
+        "src/other/handlers.py": {"functions": ["foobar"]},
+        "src/foo/handlers.py": {"functions": ["foo_bar"]},
+    }
+    assert [r["name"] for r in keyword_search("foo", foo_files, 2)] == ["foo_bar", "foobar"]
+
+    login_files = {
+        "utils/handlers.py": {"functions": ["login"]},
+        "auth/login/handlers.py": {"functions": ["login"]},
+    }
+    assert [r["file_path"] for r in keyword_search("login", login_files, 2)] == [
+        "auth/login/handlers.py", "utils/handlers.py"
+    ]
 
     # The public search boundary must apply function > class > file > import for equal
     # matches, rejecting a scorer without the type boost or with a different type order.
