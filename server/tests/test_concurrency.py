@@ -22,7 +22,7 @@ from app.main import app
 from app.services import ai_analyzer, chat_service, streaming_pipeline
 from app.services.analysis_queue import AnalysisQueue, analysis_queue
 from app.services.llm import client_kwargs, llm_cooldown, map_llm_error
-from app.services.semantic_search import calculate_relevance_score, fuzzy_match, keyword_search
+from app.services.semantic_search import fuzzy_match, keyword_search
 from app.services.session_store import SessionStore, sessions
 from app.services.streaming_pipeline import PipelineError, StreamingPipeline
 
@@ -574,32 +574,34 @@ def test_session_store_is_safe_to_use_from_several_threads():
 
 # --------------------------------------------------------------------------- search cost
 def test_keyword_ranking_follows_the_documented_precedence():
-    # Exact name outranks a name that merely contains the term, and a name match outranks
-    # a match confined to the file path. These reject path-first and substring-first ranking.
+    # Exact name outranks a containing name, which outranks a name with the term as a word;
+    # name matches also outrank path-only matches. The shuffled input rejects stable-input
+    # ordering, substring-first ranking, and path-first ranking.
     files = {
         "src/quasar/module.py": {"functions": ["unrelated"]},
-        "src/symbols.py": {"functions": ["quasar", "quasar_handler"]},
+        "src/symbols.py": {"functions": ["quasar_word", "quasar_handler", "quasar"]},
     }
     results = keyword_search("quasar", files, 10)
     positions = {result["name"]: i for i, result in enumerate(results)}
     assert positions["quasar"] < positions["quasar_handler"]
-    assert positions["quasar_handler"] < positions["unrelated"]
+    assert positions["quasar_handler"] < positions["quasar_word"]
+    assert positions["quasar_word"] < positions["unrelated"]
 
-    # Equal name matches use the documented function > class > file > import order,
-    # rejecting a result order based only on discovery order.
-    typed = [
-        {"type": kind, "name": "nebula", "file_path": "symbols.py"}
-        for kind in ("function", "class", "file", "import")
-    ]
-    ranked_types = [item["type"] for item in sorted(
-        typed, key=lambda item: calculate_relevance_score(item, {"nebula"}, {"nebula"}),
-        reverse=True
-    )]
+    # The public search boundary must apply function > class > file > import for equal
+    # matches, rejecting a scorer without the type boost or with a different type order.
+    typed = {
+        "src/imports.py": {"imports": ["nebula"]},
+        "src/nebula.py": {},
+        "src/classes.py": {"classes": ["nebula"]},
+        "src/functions.py": {"functions": ["nebula"]},
+    }
+    ranked_types = [r["type"] for r in keyword_search("nebula", typed, 10)
+                    if r["name"] in {"nebula", "nebula.py"}]
     assert ranked_types == ["function", "class", "file", "import"]
 
     # A name matching both query terms outranks one matching only one, rejecting single-term
     # accumulation that ignores the multi-term bonus.
-    multi = {"src/items.py": {"functions": ["alpha_beta", "alpha"]}}
+    multi = {"src/items.py": {"functions": ["alpha", "alpha_beta"]}}
     assert [r["name"] for r in keyword_search("alpha beta", multi, 2)] == ["alpha_beta", "alpha"]
 
     # The removed optimization must not change the public fuzzy matcher for a missing term.
