@@ -55,7 +55,8 @@ def search(data: SearchRequest):
         # The client resends with analysis_data on this status.
         raise HTTPException(status_code=404, detail="Session not found or expired")
     if pipeline:
-        files = pipeline.analyzer.files
+        # The scan can extend this dict while this synchronous endpoint runs in a worker thread.
+        files = dict(pipeline.analyzer.files)
         index = pipeline.vector_index
     else:
         files = files_from_analysis_data(data.analysis_data or {})

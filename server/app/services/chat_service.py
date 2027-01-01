@@ -65,7 +65,8 @@ def info_from_pipeline(pipeline) -> dict:
         "dependencies": r.get("dependencies") or {},
         "entry_points": r.get("entry_points") or [],
         "key_files": r.get("key_files") or [],
-        "files": pipeline.analyzer.files,   # includes truncated `content`
+        # The scan can extend this dict while synchronous chat work runs in a worker thread.
+        "files": dict(pipeline.analyzer.files),   # includes truncated `content`
     }
 
 
@@ -246,7 +247,8 @@ def build_chat_context(question: str, history: Optional[List[dict]], analysis_da
     overview = build_overview(info)
     code_budget = max(2000, config.CHAT_CONTEXT_CHARS - len(overview))
 
-    retriever = RepoRetriever(pipeline.vector_index, pipeline.results.get("call_graph"), pipeline.analyzer.files) if pipeline else None
+    retriever = RepoRetriever(pipeline.vector_index, pipeline.results.get("call_graph"),
+                              info["files"]) if pipeline else None
     if retriever and retriever.available:
         code, sources = retriever.retrieve(question, history, code_budget)
         mode = "semantic"

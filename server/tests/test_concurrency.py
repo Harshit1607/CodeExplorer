@@ -436,6 +436,7 @@ def test_analyses_share_one_bounded_thread_pool(tmp_path, monkeypatch):
     finally:
         if streaming_pipeline._executor:
             streaming_pipeline._executor.shutdown(wait=False)
+            streaming_pipeline._executor = None
     assert all(_events(p)[-1]["event"] == "analysis_complete" for p in pipelines)
     assert 1 <= pool_threads <= 2
     assert not any(n.startswith("pipeline-") for n in names)   # no pool per analysis any more
