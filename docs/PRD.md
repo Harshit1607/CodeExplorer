@@ -2,7 +2,7 @@
 
 ## 1. Overview
 
-CodeExplorer is a free developer tool that analyzes a public GitHub repository and provides structured, repository-grounded insights into the codebase. The tool helps developers understand project architecture, key modules, dependencies, and code relationships through interactive visualizations and AI-powered features.
+CodeExplorer is a free developer tool that analyzes a GitHub repository (public, or private with the user's own access token) and provides structured, repository-grounded insights into the codebase. The tool helps developers understand project architecture, key modules, dependencies, and code relationships through interactive visualizations and AI-powered features.
 
 ---
 
@@ -40,7 +40,7 @@ There is no free tool that provides automated, architecture-level understanding 
 ### Core Analysis & Pipeline
 - **Streaming Analysis Pipeline** — Real-time progress updates via Server-Sent Events (SSE) in 4 stages (Meta, Scan, Deep Analysis, AI Reporting)
 - **Concurrent Processing Engine** — Multi-threaded static analysis (8 workers) for high-speed scanning
-- Single public GitHub repository analysis via URL input
+- Single GitHub repository analysis via URL input (private repositories with the user's own GitHub access token)
 - **Multi-language parsing**:
   - First-class (tree-sitter): Python, JavaScript/TypeScript, Java, Rust, C/C++. Exact functions, classes, imports and call sites.
   - Basic (regex): Go, Ruby, PHP, C#, Swift, Kotlin, Scala, Vue, Svelte.
@@ -99,7 +99,7 @@ There is no free tool that provides automated, architecture-level understanding 
 - Must be deployable using free-tier infrastructure
 - Chat powered by Groq free tier (28k character context limit, rate limiting)
 - Must restrict chat explanations strictly to repository content
-- Public repositories only
+- Private repositories only with a token the user supplies; their analyses are never cached
 - Per-client rate limits and a cap on concurrent analyses (protects the shared Groq quota and server CPU)
 
 ---
@@ -107,7 +107,7 @@ There is no free tool that provides automated, architecture-level understanding 
 ## 8. Future Scope
 
 - Multi-user support
-- Private repository access
+- Sign in with GitHub (OAuth / GitHub App) for private repository access
 - Multiple repository comparison
 - Saved analysis history and session persistence
 - IDE plugins

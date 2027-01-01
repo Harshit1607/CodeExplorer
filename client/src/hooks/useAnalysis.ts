@@ -94,43 +94,71 @@ function describe(eventName: string, data: any): string | null {
   }
 }
 
+/**
+ * Marks a stored session as started with a GitHub token (never the token itself): reconnecting
+ * to it must not start a new, anonymous analysis once the server has forgotten it.
+ */
+const tokenSessionKey = (repoUrl: string) => `codeexplorer_token_session_${repoUrl}`;
+
+function clearSession(repoUrl: string) {
+  sessionStorage.removeItem(`codeexplorer_session_${repoUrl}`);
+  sessionStorage.removeItem(tokenSessionKey(repoUrl));
+}
+
 /** Forget the remembered repo so a reload after a fatal error doesn't retry it forever. */
 function forgetRepo(repoUrl: string) {
-  sessionStorage.removeItem(`codeexplorer_session_${repoUrl}`);
+  clearSession(repoUrl);
   if (sessionStorage.getItem('codeexplorer_last_repo') === repoUrl) {
     sessionStorage.removeItem('codeexplorer_last_repo');
   }
 }
 
+const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+
+/**
+ * Start an analysis with a GitHub access token (private repositories) and return its session id.
+ * The token goes in a POST body, never in a URL: the stream itself (an EventSource GET, which
+ * can't send headers or a body) then only carries the session id.
+ */
+async function startWithToken(repoUrl: string, githubToken: string, signal: AbortSignal): Promise<string> {
+  let resp: Response;
+  try {
+    resp = await fetch(`${API_BASE_URL}/api/analyze/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ repo: repoUrl, github_token: githubToken }),
+      signal,
+    });
+  } catch (err) {
+    if (signal.aborted) throw err;
+    throw new Error('Could not reach the server. Please try again.');
+  }
+  const body = await resp.json().catch(() => ({}));
+  if (!resp.ok || typeof body.session_id !== 'string') {
+    throw new Error(typeof body.detail === 'string' ? body.detail : `Could not start the analysis (HTTP ${resp.status}).`);
+  }
+  return body.session_id;
+}
+
 export function useAnalysis() {
   const [state, setState] = useState<AnalysisState>(initialState);
   const eventSourceRef = useRef<EventSource | null>(null);
+  const startRequestRef = useRef<AbortController | null>(null);
 
-  const startAnalysis = useCallback((rawRepoUrl: string, forceNew = false) => {
-    if (eventSourceRef.current) {
-      eventSourceRef.current.close();
-    }
-    // One session per repository: `…/repo`, `…/repo/`, `…/repo.git` etc. share the same key.
-    const repoUrl = normalizeGithubUrl(rawRepoUrl) ?? rawRepoUrl.trim();
+  /** Close the stream and abandon a token start request still in flight. */
+  const stopCurrent = useCallback(() => {
+    startRequestRef.current?.abort();
+    startRequestRef.current = null;
+    eventSourceRef.current?.close();
+  }, []);
 
-    if (forceNew) {
-      sessionStorage.removeItem(`codeexplorer_session_${repoUrl}`);
-    }
-
-    let sessionId = sessionStorage.getItem(`codeexplorer_session_${repoUrl}`);
-    if (!sessionId) {
-      sessionId = crypto.randomUUID
-        ? crypto.randomUUID()
-        : '10000000-1000-4000-8000-100000000000'.replace(/[018]/g, c =>
-            (Number(c) ^ (crypto.getRandomValues(new Uint8Array(1))[0] & (15 >> (Number(c) / 4)))).toString(16));
-      sessionStorage.setItem(`codeexplorer_session_${repoUrl}`, sessionId);
-    }
-    sessionStorage.setItem('codeexplorer_last_repo', repoUrl);
-
-    setState({ ...initialState(), sessionId, stage: 'Connecting...', status: 'connecting' });
-
-    const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
-    const es = new EventSource(`${API_BASE_URL}/api/analyze/stream?repo=${encodeURIComponent(repoUrl)}&session_id=${sessionId}`);
+  /**
+   * Follow an analysis over SSE (starts it, unless the session already exists). With
+   * `reconnectOnly` the server never starts one: a missing session is a fatal "expired" error.
+   */
+  const openStream = useCallback((repoUrl: string, sessionId: string, reconnectOnly = false) => {
+    const es = new EventSource(`${API_BASE_URL}/api/analyze/stream?repo=${encodeURIComponent(repoUrl)}&session_id=${sessionId}`
+      + (reconnectOnly ? '&reconnect=1' : ''));
     eventSourceRef.current = es;
 
     es.onopen = () => {
@@ -262,24 +290,76 @@ export function useAnalysis() {
     };
   }, []);
 
+  /**
+   * Start (or reconnect to) an analysis. With `githubToken` (private repositories) a fresh
+   * analysis is always started; the token is only sent in that one POST and never stored here.
+   */
+  const startAnalysis = useCallback((rawRepoUrl: string, forceNew = false, githubToken?: string) => {
+    stopCurrent();
+    // One session per repository: `…/repo`, `…/repo/`, `…/repo.git` etc. share the same key.
+    const repoUrl = normalizeGithubUrl(rawRepoUrl) ?? rawRepoUrl.trim();
+
+    if (forceNew || githubToken) {
+      clearSession(repoUrl);
+    }
+    if (githubToken) {
+      // A reload before the session exists returns to the form, never to an anonymous start.
+      sessionStorage.removeItem('codeexplorer_last_repo');
+      setState({ ...initialState(), stage: 'Connecting...', status: 'connecting' });
+      const controller = new AbortController();
+      startRequestRef.current = controller;
+      startWithToken(repoUrl, githubToken, controller.signal)
+        .then(sessionId => {
+          if (controller.signal.aborted) return;
+          startRequestRef.current = null;
+          // Reconnects (reloads, EventSource retries) only follow this session: once the server has
+          // forgotten it, the analysis must be started again with the token, never anonymously.
+          sessionStorage.setItem(`codeexplorer_session_${repoUrl}`, sessionId);
+          sessionStorage.setItem(tokenSessionKey(repoUrl), '1');
+          sessionStorage.setItem('codeexplorer_last_repo', repoUrl);
+          setState(s => ({ ...s, sessionId }));
+          openStream(repoUrl, sessionId, true);
+        })
+        .catch((err: Error) => {
+          if (controller.signal.aborted) return;
+          startRequestRef.current = null;
+          forgetRepo(repoUrl);
+          setState(s => ({ ...s, status: 'error', error: err.message }));
+        });
+      return;
+    }
+
+    sessionStorage.setItem('codeexplorer_last_repo', repoUrl);
+    let sessionId = sessionStorage.getItem(`codeexplorer_session_${repoUrl}`);
+    const reconnectOnly = sessionId !== null && sessionStorage.getItem(tokenSessionKey(repoUrl)) !== null;
+    if (!sessionId) {
+      sessionId = crypto.randomUUID
+        ? crypto.randomUUID()
+        : '10000000-1000-4000-8000-100000000000'.replace(/[018]/g, c =>
+            (Number(c) ^ (crypto.getRandomValues(new Uint8Array(1))[0] & (15 >> (Number(c) / 4)))).toString(16));
+      sessionStorage.setItem(`codeexplorer_session_${repoUrl}`, sessionId);
+    }
+
+    setState({ ...initialState(), sessionId, stage: 'Connecting...', status: 'connecting' });
+    openStream(repoUrl, sessionId, reconnectOnly);
+  }, [stopCurrent, openStream]);
+
   const cancelAnalysis = useCallback(() => {
-    if (eventSourceRef.current) {
-      eventSourceRef.current.close();
+    if (eventSourceRef.current || startRequestRef.current) {
+      stopCurrent();
       setState(s => ({ ...s, status: 'idle', stage: 'Cancelled' }));
     }
-  }, []);
+  }, [stopCurrent]);
 
   const resetAnalysis = useCallback(() => {
-    if (eventSourceRef.current) {
-      eventSourceRef.current.close();
-    }
+    stopCurrent();
     const lastRepo = sessionStorage.getItem('codeexplorer_last_repo');
     if (lastRepo) {
-      sessionStorage.removeItem(`codeexplorer_session_${lastRepo}`);
+      clearSession(lastRepo);
       sessionStorage.removeItem('codeexplorer_last_repo');
     }
     setState(s => ({ ...s, status: 'idle', stage: '', error: null, progress: 0 }));
-  }, []);
+  }, [stopCurrent]);
 
   return { state, startAnalysis, cancelAnalysis, resetAnalysis };
 }

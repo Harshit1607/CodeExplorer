@@ -1,6 +1,6 @@
 # CodeExplorer
 
-**Understand an unfamiliar GitHub repository in minutes.** CodeExplorer analyzes a public GitHub repository and turns it into an interactive dashboard: dependency and call graphs, a layered architecture view, ready-to-run Quick Start commands, an AI architecture report, and a chat that answers questions from the repository's own code, with citations you can check.
+**Understand an unfamiliar GitHub repository in minutes.** CodeExplorer analyzes a GitHub repository (public, or private with your own access token) and turns it into an interactive dashboard: dependency and call graphs, a layered architecture view, ready-to-run Quick Start commands, an AI architecture report, and a chat that answers questions from the repository's own code, with citations you can check.
 
 **Live demo:** <https://code-explorer-rouge.vercel.app>
 
@@ -31,8 +31,14 @@ The repository is the only source of truth. Static analysis comes from real pars
 - **Analysis cache keyed by `owner/repo@commit`.** Finished analyses and chunk embeddings are stored in SQLite on disk. Re-analyzing an unchanged commit skips the clone, parsing and embedding, and a new commit only re-embeds the chunks that changed.
 - **Leaner indexing.** Tests, generated files (e.g. `*.gen.ts`, `*_pb2.py`, `migrations/`, minified bundles) and vendored code stay out of the search index. Minified files and files over 1.5 MB are counted but not parsed.
 
+### Private repositories
+- **Bring your own token.** Open *Private repository? Use a GitHub access token* in the form and paste a GitHub personal access token. A [fine-grained token](https://github.com/settings/personal-access-tokens/new) limited to the repository, with read-only **Contents** and **Metadata** permissions, is enough.
+- **The token is only used to read the repository.** It is sent once, in the body of `POST /api/analyze/start`, used for that analysis's GitHub metadata request and clone (instead of the server's `GITHUB_TOKEN`), then dropped. It never goes in a URL, a log line, a stream event or the clone's git config: git gets it as an HTTP header through environment variables. The browser keeps it in memory only (a reload forgets it), and *Clear token* removes it. Reloading the page reconnects to a running analysis; once the server has forgotten that analysis, you are asked to start it again with your token (it is never restarted without one).
+- **Private analyses stay private.** They are never cached or shared with other sessions, and chat, search and the call graph reach them only through the analysis's unguessable session id. As with any analysis, code excerpts are sent to Groq for the AI report and chat.
+
 ### Safe to host
 - Per-client rate limits, a cap on concurrent analyses, a repository size cap, a clone timeout, a request body limit and a CORS allow-list. Analyses nobody is watching any more are cancelled. See [docs/TechSpecs.md §9](docs/TechSpecs.md#9-rate-limiting--abuse-protection).
+- git never uses the server's own credentials, so without a token only public repositories can be analyzed (and cached).
 
 ---
 
@@ -42,6 +48,7 @@ The repository is the only source of truth. Static analysis comes from real pars
  Browser (React + Vite)                         Server (FastAPI)
  ┌──────────────────────────┐   SSE stream    ┌───────────────────────────────────────────────┐
  │ RepositoryInput          │ ◄────────────── │ GET /api/analyze/stream                        │
+ │  + GitHub token (private)│ ── POST ──────► │ POST /api/analyze/start (with a token)         │
  │ useAnalysis (EventSource)│                 │   streaming_pipeline.py                        │
  │ 13 result tabs           │                 │   1. git ls-remote → analysis cache hit?       │
  │                          │   JSON APIs     │   2. GitHub metadata, shallow git clone        │
@@ -56,12 +63,12 @@ The repository is the only source of truth. Static analysis comes from real pars
                                               └───────────────────────────────────────────────┘
 ```
 
-1. The client opens an SSE connection to `GET /api/analyze/stream?repo=<github url>`. The URL is normalized to `https://github.com/<owner>/<repo>`.
-2. The server looks up the current commit with `git ls-remote`. If `owner/repo@commit` is cached, the stored results are replayed and the search index is rebuilt from cached embeddings.
+1. The client opens an SSE connection to `GET /api/analyze/stream?repo=<github url>`. The URL is normalized to `https://github.com/<owner>/<repo>`. With an access token (private repositories), the client first sends the URL and token to `POST /api/analyze/start`, which starts the analysis and returns its session id; the SSE connection then follows that session.
+2. The server looks up the current commit with `git ls-remote`. If `owner/repo@commit` is cached, the stored results are replayed and the search index is rebuilt from cached embeddings. Analyses made with a token skip this step.
 3. Otherwise it fetches GitHub metadata, shallow-clones the repository into a temporary directory (progress streamed live), and scans files in parallel (`ThreadPoolExecutor`), streaming file metrics, the file tree and languages.
 4. Deep analysis then produces key files, frameworks/databases/dependencies, the file dependency graph, the call graph, the architecture diagram and the Quick Start commands.
 5. Meanwhile the code is chunked along symbols and embedded locally. The AI report waits for that index, up to `AI_REPORT_INDEX_WAIT_SECONDS`, then is written from retrieved excerpts.
-6. The clone is deleted. Sessions live in memory with a TTL, so chat, search and call-graph queries reuse the server-side data. The finished analysis is written to the cache.
+6. The clone is deleted. Sessions live in memory with a TTL, so chat, search and call-graph queries reuse the server-side data. The finished analysis is written to the cache, unless it was made with a token.
 
 For the full event list, endpoints and component details, see [docs/TechSpecs.md](docs/TechSpecs.md).
 
@@ -126,7 +133,7 @@ Server settings are read from `server/.env`. [`server/.env.example`](server/.env
 |---|---|---|
 | `GROQ_API_KEY` | – | Required for chat and the AI report |
 | `GROQ_MODEL` | `openai/gpt-oss-120b` | Groq model used for chat and the report |
-| `GITHUB_TOKEN` | – | Raises the GitHub API limit (60 req/h without it). Recommended for shared deployments, because the repo size cap needs GitHub metadata |
+| `GITHUB_TOKEN` | – | Raises the GitHub API limit (60 req/h without it). Recommended for shared deployments, because the repo size cap needs GitHub metadata. Used for metadata only, never for cloning, and not for analyses made with a user's token |
 | `CORS_ALLOWED_ORIGINS` | *(localhost only)* | Comma-separated browser origins allowed to call the API |
 | `RATE_LIMIT_ENABLED` | `true` | Per-client limits (`RATE_LIMIT_ANALYZE`, `RATE_LIMIT_CHAT`, `RATE_LIMIT_SEARCH`) |
 | `RATE_LIMIT_PROXY_HOPS` | `0` | Set to the number of trusted reverse proxies in front of the server |
@@ -153,6 +160,7 @@ The pytest suite (`server/tests/`) covers:
 - docs/config indexing and AI-report grounding
 - GitHub URL normalization
 - security and server guards (CORS, body limits, rate limits, size caps, clone handling)
+- private repositories (the token never reaches URLs, logs, events or git config; private analyses never reach the cache; the tokenless flow is unchanged)
 
 For the client, `npm run lint` runs ESLint and `npm run build` type-checks and bundles into `client/dist/`.
 
@@ -179,7 +187,8 @@ More detail: [SETUP.md → Production Deployment](SETUP.md#production-deployment
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /api/analyze/stream?repo=&session_id=` | Start or reconnect to an analysis (SSE) |
+| `GET /api/analyze/stream?repo=&session_id=[&reconnect=1]` | Start or reconnect to an analysis (SSE); `reconnect=1` only reconnects |
+| `POST /api/analyze/start` | Start an analysis with a GitHub access token (private repositories); returns the session id to stream |
 | `GET /api/analyze/{session_id}/status` | Pipeline and search-index status |
 | `GET /api/callgraph/{session_id}/functions` · `/node` · `/neighbourhood` | Paged, searchable call-graph queries |
 | `POST /api/chat` | Retrieval-augmented Q&A with sources |
@@ -234,7 +243,7 @@ CodeExplorer/
 
 ## Limitations
 
-- Public GitHub repositories only; no authentication or saved history
+- GitHub repositories only. Private ones need a personal access token pasted into the form (there is no "Sign in with GitHub"); no saved history
 - Single server worker (in-memory sessions, indexes and rate limits); only the analysis cache persists
 - Chat and the AI report see a bounded slice of retrieved code (`CHAT_CONTEXT_CHARS`, `AI_REPORT_CODE_CHARS`) to fit the Groq free tier, and share its quota
 - Go, C#, Kotlin and the other regex-analyzed languages get less precise symbols and edges than the tree-sitter languages

@@ -1,8 +1,13 @@
 import { useState, useEffect } from 'react';
 import { normalizeGithubUrl } from '../lib/githubUrl';
 
+// GitHub tokens (ghp_…, github_pat_…, gho_…, legacy hex) are letters, digits and `_` only.
+const TOKEN_RE = /^[A-Za-z0-9_]{1,255}$/;
+const NEW_TOKEN_URL = 'https://github.com/settings/personal-access-tokens/new';
+
 interface RepositoryInputProps {
-  onAnalysisStart: (repoUrl: string) => void;
+  /** `githubToken` is set for private repositories. */
+  onAnalysisStart: (repoUrl: string, githubToken?: string) => void;
   isLoading: boolean;
   error?: string | null;
   status: 'idle' | 'connecting' | 'streaming' | 'complete' | 'error';
@@ -16,8 +21,16 @@ export default function RepositoryInput({
 }: RepositoryInputProps) {
   const [repoUrl, setRepoUrl] = useState('');
   const [localError, setLocalError] = useState('');
+  // The token lives in memory only.
+  const [token, setToken] = useState('');
+  const [showToken, setShowToken] = useState(false);
 
   const error = localError || externalError;
+
+  const clearToken = () => {
+    setToken('');
+    setShowToken(false);
+  };
 
   // Sync internal state with session storage or clear if idle
   useEffect(() => {
@@ -45,8 +58,14 @@ export default function RepositoryInput({
       return;
     }
 
+    const githubToken = token.trim();
+    if (githubToken && !TOKEN_RE.test(githubToken)) {
+      setLocalError("That doesn't look like a GitHub access token. Paste the token exactly as GitHub shows it.");
+      return;
+    }
+
     setRepoUrl(normalized);
-    onAnalysisStart(normalized);
+    onAnalysisStart(normalized, githubToken || undefined);
   };
 
   const getRepoName = (url: string) => {
@@ -95,7 +114,8 @@ export default function RepositoryInput({
           Analyze Repository
         </h2>
         <p className="text-sm text-[var(--text-secondary)]">
-          Enter a public GitHub repository URL to analyze its structure, dependencies, and key files
+          Enter a GitHub repository URL to analyze its structure, dependencies, and key files.
+          Private repositories need a GitHub access token.
         </p>
       </div>
 
@@ -119,6 +139,66 @@ export default function RepositoryInput({
                      transition-all duration-200"
           />
         </div>
+
+        {!showToken ? (
+          <button
+            type="button"
+            onClick={() => setShowToken(true)}
+            disabled={isLoading}
+            className="text-sm font-medium text-primary-500 hover:underline disabled:opacity-50"
+          >
+            Private repository? Use a GitHub access token
+          </button>
+        ) : (
+          <div className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-tertiary)] p-4 space-y-3">
+            <div>
+              <label htmlFor="github-token" className="block text-sm font-medium text-[var(--text-primary)] mb-2">
+                GitHub access token <span className="font-normal text-[var(--text-muted)]">(private repositories)</span>
+              </label>
+              <div className="flex gap-2">
+                <input
+                  id="github-token"
+                  name="github-token"
+                  type="password"
+                  value={token}
+                  onChange={(e) => setToken(e.target.value)}
+                  placeholder="github_pat_…"
+                  disabled={isLoading}
+                  autoComplete="off"
+                  autoCapitalize="off"
+                  spellCheck={false}
+                  data-1p-ignore
+                  data-lpignore="true"
+                  className="flex-1 min-w-0 px-4 py-2.5 border border-[var(--border-color)] rounded-xl
+                           focus:ring-2 focus:ring-primary-500 focus:border-primary-500
+                           bg-[var(--bg-secondary)] text-[var(--text-primary)] placeholder-[var(--text-muted)]
+                           disabled:opacity-50 disabled:cursor-not-allowed"
+                />
+                <button
+                  type="button"
+                  onClick={clearToken}
+                  disabled={isLoading}
+                  className="px-3 py-2 text-sm font-medium text-[var(--text-secondary)] border border-[var(--border-color)]
+                           rounded-xl hover:border-primary-400 hover:text-primary-500 disabled:opacity-50 transition-colors"
+                >
+                  Clear token
+                </button>
+              </div>
+            </div>
+            <p className="text-xs text-[var(--text-secondary)]">
+              Use a{' '}
+              <a href={NEW_TOKEN_URL} target="_blank" rel="noopener noreferrer" className="text-primary-500 hover:underline">
+                fine-grained personal access token
+              </a>{' '}
+              limited to this repository, with read-only <strong>Contents</strong> and <strong>Metadata</strong> permissions.
+              It is sent once to start the analysis, used only to read the repository's metadata and clone it, then
+              discarded by the server. It never goes in a URL, and analyses made with a token are never cached.
+            </p>
+            <p className="text-xs text-amber-700 dark:text-amber-400">
+              The repository's code is sent to the AI provider (Groq) to write the AI report and answer chat questions.
+            </p>
+          </div>
+        )}
 
         {error && (
           <div className="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-xl p-4">

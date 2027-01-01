@@ -175,7 +175,7 @@ Then update `VITE_API_URL` in `.env.local` to `http://localhost:8001`
 
 **Problem**: Git clone fails with authentication error
 - **Solution**: Make sure the repository URL is valid and accessible
-- Only public repositories are supported
+- A private repository needs a GitHub access token that can read it (*Private repository? Use a GitHub access token* in the form)
 
 **Problem**: Analysis only shows basic results for Python / JS / Java / Rust / C++ (no exact symbols, fewer file dependencies)
 - **Solution**: tree-sitter is missing, so the analyzer fell back to regex analysis. Reinstall the dependencies inside the virtual environment:
@@ -222,7 +222,7 @@ npm run dev -- --port 3001
 - **Solution**: Large repositories take longer to analyze. Start with smaller repos for testing.
 
 **Problem**: "Repository not found" error
-- **Solution**: Ensure the GitHub URL is correct and the repository is public
+- **Solution**: Ensure the GitHub URL is correct. For a private repository, add an access token that can read it (a fine-grained token needs the repository selected, with read-only Contents and Metadata permissions)
 
 **Problem**: Dark mode not working
 - **Solution**: The UI automatically detects system theme preference. Check your OS theme settings.
