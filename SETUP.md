@@ -69,7 +69,7 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-This runs the `server/tests/` suite: one sample project per language (Python, TypeScript, Java, Rust, C++) through the analyzer, plus analysis-quality, big-repo, docs-indexing, AI-report grounding, URL and security tests. Expect every test to pass (`N passed`).
+This runs the `server/tests/` suite: one sample project per language (Python, TypeScript, Java, Rust, C++) through the analyzer, plus analysis-quality, big-repo, concurrency/load-harness, docs-indexing, AI-report grounding, URL and security tests. Expect every test to pass (`N passed`).
 
 ### Step 3: Frontend Setup
 

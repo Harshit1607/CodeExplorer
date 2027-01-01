@@ -42,7 +42,7 @@ The repository is the only source of truth. Static analysis comes from real pars
 
 ### Several people at once
 - **A waiting line instead of "try again later".** When every analysis slot is busy, new analyses wait in line and the page shows each person's position. They start automatically.
-- **One run per commit.** People who open the same repository while it is being analyzed get that run's progress and results instead of a second clone, parse and embedding.
+- **One run per commit.** With the analysis cache enabled, people who open the same repository while it is being analyzed get that run's progress and results instead of a second clone, parse and embedding.
 - **Responsive while busy.** All analyses share one small thread pool, search is about 10x cheaper, and big cached analyses load without freezing other requests, so chat, search and status stay fast while analyses run. When the shared Groq quota is used up, chat says so at once, with the time to wait.
 
 ---
@@ -69,7 +69,7 @@ The repository is the only source of truth. Static analysis comes from real pars
 ```
 
 1. The client opens an SSE connection to `GET /api/analyze/stream?repo=<github url>`. The URL is normalized to `https://github.com/<owner>/<repo>`. With an access token (private repositories), the client first sends the URL and token to `POST /api/analyze/start`, which starts the analysis and returns its session id; the SSE connection then follows that session.
-2. The server looks up the current commit with `git ls-remote`. If `owner/repo@commit` is cached, the stored results are replayed and the search index is rebuilt from cached embeddings. If someone else is analyzing that commit right now, their run is shown instead. Analyses made with a token skip this step and are never shared.
+2. The server looks up the current commit with `git ls-remote`. If `owner/repo@commit` is cached, the stored results are replayed and the search index is rebuilt from cached embeddings. With the analysis cache enabled, someone else analyzing that commit right now is shown instead. Analyses made with a token skip this step and are never shared.
 3. Otherwise it fetches GitHub metadata, waits for a free analysis slot if all are busy (streaming its place in line), shallow-clones the repository into a temporary directory (progress streamed live), and scans files on a thread pool shared by all analyses, streaming file metrics, the file tree and languages.
 4. Deep analysis then produces key files, frameworks/databases/dependencies, the file dependency graph, the call graph, the architecture diagram and the Quick Start commands.
 5. Meanwhile the code is chunked along symbols and embedded locally. The AI report waits for that index, up to `AI_REPORT_INDEX_WAIT_SECONDS`, then is written from retrieved excerpts.
@@ -234,6 +234,7 @@ CodeExplorer/
 │   │   ├── core/               # config, rate limiting, CORS, body limit
 │   │   └── services/
 │   │       ├── streaming_pipeline.py   # clone → scan → analysis → AI report, SSE events
+│   │       ├── analysis_queue.py       # shared admission queue for fresh analyses
 │   │       ├── source_parser.py        # tree-sitter symbols, imports, call sites
 │   │       ├── code_analyzer.py        # static analysis orchestration, call graph
 │   │       ├── import_resolver.py      # import → file resolution per language
@@ -246,6 +247,7 @@ CodeExplorer/
 │   │       ├── rag_retriever.py, chat_service.py         # RAG chat
 │   │       └── ai_analyzer.py, report_grounding.py       # AI architecture report
 │   ├── tests/                  # pytest suite
+│   ├── loadtest/               # concurrent-load harness and local fixtures
 │   ├── .env.example            # every server setting, with defaults
 │   ├── requirements.txt
 │   └── requirements-dev.txt
