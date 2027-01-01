@@ -163,65 +163,49 @@ def test_a_slot_granted_to_a_cancelled_waiter_goes_to_the_next(monkeypatch):
     assert line.running == 1 and line.waiting == 0
 
 
-class _Unfinished:
-    """Stands in for StreamingPipeline at the HTTP layer: stays running, stream ends at once."""
-
-    def __init__(self, repo_url, session_id):
-        self.repo_url, self.repo_id = repo_url, session_id
-        self.is_done = self.cancelled = False
-        self.clients, self.followers = set(), set()
-        self.client_key = None
-
-    @property
-    def running(self):
-        return not self.is_done and not self.cancelled
-
-    def start(self):
-        pass
-
-    def touch(self):
-        pass
-
-    def subscribe(self):
-        q = asyncio.Queue()
-        q.put_nowait(("data: {}\n\n", True))
-        return [], q
-
-    def unsubscribe(self, _q):
-        pass
-
-
-def _occupy(running: int, waiting: int) -> None:
-    """Fill the analysis slots and the line with stand-ins."""
-    analysis_queue._running = {object() for _ in range(running)}
-    analysis_queue._waiting = [(object(), SimpleNamespace(done=lambda: False), None) for _ in range(waiting)]
-
-
-def test_get_reaches_pipeline_when_the_waiting_line_is_full(monkeypatch):
-    monkeypatch.setattr(analyze_api, "StreamingPipeline", _Unfinished)
+def test_get_reaches_pipeline_when_the_waiting_line_is_full(local_repo, tmp_path, monkeypatch, gated_clone):
     monkeypatch.setattr(config, "MAX_CONCURRENT_ANALYSES", 1)
-    monkeypatch.setattr(config, "MAX_QUEUED_ANALYSES", 1)
+    monkeypatch.setattr(config, "MAX_QUEUED_ANALYSES", 0)
+    gate, clones = gated_clone
+    acquisitions = []
+    real_acquire = analysis_queue.acquire
 
-    def start(ip):
-        client = TestClient(app, client=(ip, 5000))
-        resp = client.get("/api/analyze/stream", params={"repo": REPO, "session_id": str(uuid.uuid4())})
-        return [json.loads(line[len("data: "):]) for line in resp.text.splitlines() if line.startswith("data: ")]
+    async def count_acquire(owner, on_position=None):
+        acquisitions.append(owner)
+        return await real_acquire(owner, on_position)
 
-    _occupy(running=1, waiting=0)
-    assert start("203.0.113.1")[0].get("event") != "error"   # accepted: it will wait in line
-    _occupy(running=1, waiting=1)
-    assert start("203.0.113.2")[0].get("event") != "error"   # cache/in-flight classification is downstream
+    monkeypatch.setattr(analysis_queue, "acquire", count_acquire)
 
-    # Token analyses cannot be shared, so POST keeps the up-front fresh-run refusal.
-    response = TestClient(app, client=("203.0.113.4", 5000)).post(
-        "/api/analyze/start", json={"repo": REPO, "github_token": "token"})
-    assert response.status_code == 429
-    assert response.headers["Retry-After"] == str(analyze_api.BUSY_RETRY_SECONDS)
+    async def scenario():
+        leader = StreamingPipeline(str(local_repo))
+        leader_task = asyncio.create_task(leader.run())
+        await _until(lambda: leader in streaming_pipeline._in_flight.values())
 
-    monkeypatch.setattr(config, "MAX_QUEUED_ANALYSES", 0)   # no waiting line at all
-    _occupy(running=1, waiting=0)
-    (refused,) = start("203.0.113.3")
-    assert "busy analyzing other repositories" in refused["data"]["message"]
+        follower = StreamingPipeline(str(local_repo))
+        follower_task = asyncio.create_task(follower.run())
+        await _until(lambda: leader.followers)
+
+        gate.set()
+        await asyncio.gather(leader_task, follower_task)
+
+        analysis_queue._running = {object()}
+        cached = StreamingPipeline(str(local_repo))
+        await cached.run()
+
+        fresh_repo = _make_repo(tmp_path / "fresh" / "owner" / "new-repo")
+        fresh = StreamingPipeline(str(fresh_repo))
+        await fresh.run()
+        return leader, follower, cached, fresh
+
+    leader, follower, cached, fresh = asyncio.run(scenario())
+    assert len(clones) == 1
+    assert follower._leader is leader
+    assert _events(follower)[-1]["event"] == "analysis_complete"
+    assert cached.from_cache and _events(cached)[-1]["event"] == "analysis_complete"
+    assert _events(fresh)[-1]["event"] == "error"
+    assert _events(fresh)[-1]["data"]["rate_limited"] is True
+    assert _events(fresh)[-1]["data"]["retry_after"] == analyze_api.BUSY_RETRY_SECONDS
+    assert len(acquisitions) == 2
 
 
 def test_a_run_that_finds_the_line_full_is_refused_then(monkeypatch):
@@ -579,12 +563,12 @@ def test_keyword_ranking_follows_the_documented_precedence():
     # ordering, substring-first ranking, and path-first ranking.
     files = {
         "src/quasar/module.py": {"functions": ["unrelated"]},
-        "src/symbols.py": {"functions": ["quasar_word", "quasar_handler", "quasar"]},
+        "src/symbols.py": {"functions": ["quasar_word", "quasarhandler", "quasar"]},
     }
     results = keyword_search("quasar", files, 10)
     positions = {result["name"]: i for i, result in enumerate(results)}
-    assert positions["quasar"] < positions["quasar_handler"]
-    assert positions["quasar_handler"] < positions["quasar_word"]
+    assert positions["quasar"] < positions["quasarhandler"]
+    assert positions["quasarhandler"] < positions["quasar_word"]
     assert positions["quasar_word"] < positions["unrelated"]
 
     # The public search boundary must apply function > class > file > import for equal

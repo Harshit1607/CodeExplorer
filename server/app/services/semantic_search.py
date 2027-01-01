@@ -214,18 +214,19 @@ def calculate_relevance_score(item: Dict, query_terms: Set[str], expanded_terms:
         # Exact name match (highest score)
         if term == name_lower:
             score += 25.0
-        # Name contains term
-        elif term in name_lower:
-            score += 15.0
         # Term matches a word in the name
         elif term in name_words:
             score += 12.0
+        # Name contains term
+        elif term in name_lower:
+            score += 15.0
 
-        # File path matches
-        if term in file_path:
-            score += 5.0
-        elif term in path_parts:
-            score += 3.0
+        # File path matches only add information not already present in the name.
+        if term not in name_words and term not in name_lower:
+            if term in file_path:
+                score += 5.0
+            elif term in path_parts:
+                score += 3.0
 
     # Score expanded term matches (lower weight)
     for term in expanded_terms - query_terms:

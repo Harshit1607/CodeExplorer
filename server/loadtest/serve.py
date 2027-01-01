@@ -201,7 +201,18 @@ async def main(port: int) -> None:
 
 if __name__ == "__main__":
     cpus = os.getenv("LOADTEST_CPUS")
-    if cpus and hasattr(os, "sched_setaffinity"):
-        os.sched_setaffinity(0, set(range(int(cpus))))   # emulate a small server
+    if cpus and hasattr(os, "sched_getaffinity") and hasattr(os, "sched_setaffinity"):
+        try:
+            requested = int(cpus)
+            available = sorted(os.sched_getaffinity(0))
+            selected = set(available[:requested]) if requested > 0 else set(available)
+            if selected:
+                os.sched_setaffinity(0, selected)
+            else:
+                print("[loadtest] CPU affinity unavailable; running without pinning", flush=True)
+        except (OSError, ValueError):
+            print("[loadtest] CPU affinity unavailable; running without pinning", flush=True)
+    elif cpus:
+        print("[loadtest] CPU affinity unavailable; running without pinning", flush=True)
     install()
     asyncio.run(main(int(sys.argv[1])))
