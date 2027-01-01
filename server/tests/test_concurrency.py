@@ -143,6 +143,38 @@ def test_started_waiter_does_not_replay_stale_queue_state(monkeypatch):
     assert started_events == ["clone_progress", "repo_meta"]
 
 
+def test_shared_follower_drops_queue_state_when_leader_starts(monkeypatch):
+    monkeypatch.setattr(config, "MAX_CONCURRENT_ANALYSES", 1)
+    monkeypatch.setattr(config, "MAX_QUEUED_ANALYSES", 1)
+
+    async def scenario():
+        blocker = object()
+        analysis_queue._running = {blocker}
+        leader = StreamingPipeline(REPO, str(uuid.uuid4()))
+        leader.emit("clone_progress", "Cloning", 1, {"phase": "Checking"})
+        leader.emit("repo_meta", "Cloning", 2, {"name": "demo"})
+        leader_waiter = asyncio.create_task(leader._wait_for_slot())
+        await asyncio.sleep(0)
+
+        follower = StreamingPipeline(REPO, str(uuid.uuid4()))
+        follower_task = asyncio.create_task(follower._follow(leader))
+        while not leader.followers:
+            await asyncio.sleep(0)
+        while "queued" not in [json.loads(raw[len("data: "):])["event"] for raw in follower.history]:
+            await asyncio.sleep(0)
+
+        analysis_queue.release(blocker)
+        await leader_waiter
+        leader.emit("analysis_complete", "Complete", 100, {"message": "All done"}, terminal=True)
+        await follower_task
+        analysis_queue.release(leader)
+        return follower
+
+    follower = asyncio.run(scenario())
+    events = [json.loads(raw[len("data: "):])["event"] for raw in follower.history]
+    assert events == ["shared_run", "clone_progress", "repo_meta"]
+
+
 def test_an_abandoned_analysis_leaves_the_line(monkeypatch):
     monkeypatch.setattr(config, "MAX_CONCURRENT_ANALYSES", 1)
     monkeypatch.setattr(config, "ANALYSIS_ABANDON_GRACE_SECONDS", 0)

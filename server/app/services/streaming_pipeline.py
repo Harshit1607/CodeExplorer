@@ -1049,6 +1049,8 @@ class StreamingPipeline:
                 self.progress = max(self.progress, leader.progress)
                 if terminal:
                     break
+                if event != "queued" and leader._queue_position is None:
+                    self._remove_coalesced("queued")
                 self._publish(event, msg)
         finally:
             leader.unfollow(q)
