@@ -90,6 +90,15 @@ class RateLimiter:
             hits.append(now)
             return None
 
+    def refund(self, rule: str, key: str) -> None:
+        """Remove the most recent recorded hit, if one exists."""
+        with self._lock:
+            hits = self._hits.get((rule, key))
+            if hits:
+                hits.pop()
+            if hits == []:
+                self._hits.pop((rule, key), None)
+
     def reset(self) -> None:
         with self._lock:
             self._hits.clear()
@@ -141,6 +150,11 @@ def check(rule: str, request: Request) -> Optional[int]:
         return None
     retry = limiter.hit(rule, client_key(request), RULES.get(rule, []))
     return None if retry is None else max(1, math.ceil(retry))
+
+
+def refund(rule: str, key: str) -> None:
+    if config.RATE_LIMIT_ENABLED:
+        limiter.refund(rule, key)
 
 
 def too_many_message(rule: str, retry_after: int) -> str:

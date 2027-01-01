@@ -99,7 +99,7 @@ async def _start_new(request: Request, repo: str, session_id: str,
                      github_token: Optional[str] = None,
                      reject_when_queue_full: bool = False) -> StreamingPipeline:
     """Start a new analysis, or raise _Refused."""
-    # Per-client capacity comes before the rate limit, so a refusal doesn't use up the quota.
+    # Per-client capacity comes before the rate limit; a late queue refusal refunds its hit.
     client = client_key(request)
     if not await _make_room_for(client):
         raise _Refused("You already have an analysis running. Wait for it to finish, "

@@ -310,7 +310,7 @@ Per-client sliding-window limits (in-memory, `app/core/rate_limit.py`), configur
 | `RATE_LIMIT_CHAT` | `6/minute;100/day` | `POST /api/chat` (the Groq free tier allows 1000 requests/day for the whole server) |
 | `RATE_LIMIT_SEARCH` | `60/minute` | `POST /api/search` |
 | `MAX_CONCURRENT_ANALYSES` | `3` | Analyses doing the expensive work (clone, parsing, embedding) at once. Later ones wait in line, first come first served, and see their position (`queued` events). Analyses served from the cache, and ones joining a run of the same commit already in progress, never take a slot. |
-| `MAX_QUEUED_ANALYSES` | `10` | Analyses that may wait in line. Only beyond that is a new analysis refused ("busy", `retry_after` 60), before the rate limit, so the refusal costs no quota. `0` = no line: refuse as soon as every slot is busy. |
+| `MAX_QUEUED_ANALYSES` | `10` | Analyses that may wait in line. A POST is refused before the rate limit when the line is full; a fresh GET refunds its analyze hit if the line fills before the pipeline admits it, so busy refusals cost no quota. `0` = no line: refuse as soon as every slot is busy. |
 | `MAX_ANALYSES_PER_CLIENT` | `1` | Running or waiting analyses per client (`0` = no limit), so one client can't fill every slot or the line. Starting a new analysis cancels the same client's previous one if nobody is watching it any more (if other people's sessions show that run, it goes on for them and stops counting against the client); one still being watched (e.g. in another tab) is kept and the new request is refused. |
 
 Analyses and clones are also bounded:

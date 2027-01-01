@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 
 from app.api import analyze as analyze_api
 from app.core import config, rate_limit
-from app.core.rate_limit import limiter, parse_limits
+from app.core.rate_limit import RateLimiter, limiter, parse_limits
 from app.main import app
 from app.services import ai_analyzer, chat_service, streaming_pipeline
 from app.services.analysis_queue import AnalysisQueue, analysis_queue
@@ -231,6 +231,86 @@ def test_a_run_that_finds_the_line_full_is_refused_then(monkeypatch):
     assert "waiting line is full" in last["data"]["message"]
     assert last["data"]["rate_limited"] is True
     assert last["data"]["retry_after"] == analyze_api.BUSY_RETRY_SECONDS
+
+
+def test_rate_limiter_refund_removes_only_the_latest_hit():
+    clock = [100.0]
+    limiter_for_test = RateLimiter(clock=lambda: clock[0])
+    limits = parse_limits("1/minute")
+
+    assert limiter_for_test.hit("analyze", "client", limits) is None
+    assert limiter_for_test.hit("analyze", "client", limits) is not None
+    limiter_for_test.refund("analyze", "client")
+    assert limiter_for_test.hit("analyze", "client", limits) is None
+    assert limiter_for_test.hit("analyze", "client", limits) is not None
+
+    limiter_for_test.refund("analyze", "other-client")
+    assert limiter_for_test.hit("analyze", "other-client", limits) is None
+
+
+def test_busy_fresh_runs_refund_analyze_quota(local_repo, monkeypatch):
+    monkeypatch.setattr(config, "RATE_LIMIT_ENABLED", True)
+    monkeypatch.setitem(rate_limit.RULES, "analyze", parse_limits("2/minute"))
+    monkeypatch.setattr(config, "MAX_ANALYSES_PER_CLIENT", 0)
+    monkeypatch.setattr(config, "MAX_CONCURRENT_ANALYSES", 1)
+    monkeypatch.setattr(config, "MAX_QUEUED_ANALYSES", 0)
+    analysis_queue._running = {object()}
+
+    async def no_cache(self):
+        return None
+
+    async def no_meta(self):
+        return None
+
+    monkeypatch.setattr(StreamingPipeline, "_load_cached", no_cache)
+    monkeypatch.setattr(StreamingPipeline, "_fetch_repo_meta", no_meta)
+
+    from starlette.requests import Request
+    request = Request({"type": "http", "method": "GET", "path": "/api/analyze/stream",
+                      "headers": [], "client": ("203.0.113.9", 1234), "scheme": "http"})
+
+    async def scenario():
+        pipelines = []
+        for _ in range(3):
+            pipeline = await analyze_api._start_new(request, str(local_repo), str(uuid.uuid4()))
+            await pipeline._task
+            pipelines.append(pipeline)
+        return pipelines
+
+    pipelines = asyncio.run(scenario())
+    assert len(pipelines) == 3
+    assert all(_events(p)[-1]["data"]["rate_limited"] is True for p in pipelines)
+    assert rate_limit.check("analyze", request) is None
+    assert rate_limit.check("analyze", request) is None
+    assert rate_limit.check("analyze", request) is not None
+
+
+def test_cached_replay_keeps_its_analyze_hit(local_repo, monkeypatch):
+    monkeypatch.setattr(config, "RATE_LIMIT_ENABLED", True)
+    monkeypatch.setitem(rate_limit.RULES, "analyze", parse_limits("1/minute"))
+    monkeypatch.setattr(config, "MAX_ANALYSES_PER_CLIENT", 0)
+
+    async def cached(self):
+        return {"cached": True}
+
+    async def replay(self, _payload):
+        self.from_cache = True
+        return None
+
+    monkeypatch.setattr(StreamingPipeline, "_load_cached", cached)
+    monkeypatch.setattr(StreamingPipeline, "_replay_cached", replay)
+    from starlette.requests import Request
+    request = Request({"type": "http", "method": "GET", "path": "/api/analyze/stream",
+                      "headers": [], "client": ("203.0.113.10", 1234), "scheme": "http"})
+
+    async def scenario():
+        pipeline = await analyze_api._start_new(request, str(local_repo), str(uuid.uuid4()))
+        await pipeline._task
+        return pipeline
+
+    pipeline = asyncio.run(scenario())
+    assert pipeline.from_cache
+    assert rate_limit.check("analyze", request) is not None
 
 
 # --------------------------------------------------------------------------- shared runs

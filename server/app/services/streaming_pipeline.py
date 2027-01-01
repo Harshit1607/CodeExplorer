@@ -55,6 +55,7 @@ import httpx
 from git import Repo, RemoteProgress
 
 from app.core import config
+from app.core.rate_limit import refund as refund_rate_limit
 from app.services.ai_analyzer import AIAnalyzer
 from app.services.analysis_cache import analysis_key, get_cache
 from app.services.analysis_queue import BUSY_RETRY_SECONDS, QueueFull, analysis_queue, busy_message
@@ -508,6 +509,7 @@ class StreamingPipeline:
         except QueueFull:
             if index_task and not index_task.done():
                 index_task.cancel()
+            refund_rate_limit("analyze", self.client_key)
             self.emit("error", "Pipeline", None,
                       {"message": busy_message(), "fatal": True,
                        "rate_limited": True, "retry_after": BUSY_RETRY_SECONDS}, terminal=True)
