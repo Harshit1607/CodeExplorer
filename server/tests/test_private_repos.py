@@ -25,6 +25,7 @@ from app.api import analyze as analyze_api
 from app.core import config, rate_limit
 from app.core.rate_limit import limiter, parse_limits
 from app.main import app
+from app.services.analysis_queue import analysis_queue
 from app.services import streaming_pipeline
 from app.services.analysis_cache import get_cache
 from app.services.session_store import sessions
@@ -274,6 +275,9 @@ class _FakePipeline:
     def cancel(self):
         self.cancelled = True
 
+    def leave(self):
+        self.cancel()
+
     def touch(self):
         pass
 
@@ -413,6 +417,8 @@ def test_start_applies_the_analysis_limits(fake_pipelines, monkeypatch):
     _assert_no_token(resp.text)
 
     monkeypatch.setattr(config, "MAX_CONCURRENT_ANALYSES", 0)
+    monkeypatch.setattr(config, "MAX_QUEUED_ANALYSES", 0)
+    analysis_queue._running = {object()}
     other = TestClient(app, client=("203.0.113.9", 5000))
     assert other.post("/api/analyze/start", json=body).status_code == 429
 

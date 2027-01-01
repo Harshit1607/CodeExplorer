@@ -1,5 +1,6 @@
 import re
-from typing import List, Dict, Any, Set
+from functools import lru_cache
+from typing import List, Dict, Any, FrozenSet, Set, Tuple
 from collections import defaultdict
 
 from app.services.path_classifier import is_secondary
@@ -98,8 +99,12 @@ CONCEPTS = {
     "business": {"service", "logic", "domain", "rule", "process"},
 }
 
-def split_identifier(name: str) -> List[str]:
-    """Split camelCase, PascalCase, and snake_case identifiers into words."""
+_CAMEL_RE = re.compile(r'([a-z])([A-Z])')
+_ACRONYM_RE = re.compile(r'([A-Z]+)([A-Z][a-z])')
+
+
+@lru_cache(maxsize=1 << 16)
+def _identifier_words(name: str) -> Tuple[str, ...]:
     # Handle snake_case and kebab-case
     name = name.replace('-', '_')
     parts = name.split('_')
@@ -108,12 +113,28 @@ def split_identifier(name: str) -> List[str]:
     for part in parts:
         # Split camelCase and PascalCase
         # Insert space before uppercase letters that follow lowercase letters
-        split = re.sub(r'([a-z])([A-Z])', r'\1 \2', part)
+        split = _CAMEL_RE.sub(r'\1 \2', part)
         # Also split consecutive uppercase followed by lowercase (e.g., XMLParser -> XML Parser)
-        split = re.sub(r'([A-Z]+)([A-Z][a-z])', r'\1 \2', split)
+        split = _ACRONYM_RE.sub(r'\1 \2', split)
         words.extend(split.lower().split())
 
-    return [w for w in words if len(w) > 1]  # Filter out single chars
+    return tuple(w for w in words if len(w) > 1)  # Filter out single chars
+
+
+def split_identifier(name: str) -> List[str]:
+    """Split camelCase, PascalCase, and snake_case identifiers into words."""
+    # Cached: every search scores every symbol of the repository, so the same names come back.
+    return list(_identifier_words(name))
+
+
+@lru_cache(maxsize=1 << 14)
+def _path_parts(file_path: str) -> FrozenSet[str]:
+    """Directory / file name components of a (lower-case) path, and their words."""
+    path_parts = set()
+    for part in file_path.replace("\\", "/").split("/"):
+        path_parts.add(part.lower())
+        path_parts.update(_identifier_words(part))
+    return frozenset(path_parts)
 
 def expand_query(query: str) -> Set[str]:
     """Expand query with related concepts."""
@@ -178,14 +199,15 @@ def calculate_relevance_score(item: Dict, query_terms: Set[str], expanded_terms:
     item_type = item.get("type", "")
 
     # Split the name into component words
-    name_words = set(split_identifier(name))
+    name_words = set(_identifier_words(name))
     name_words.add(name_lower)
 
     # Extract directory/path components
-    path_parts = set()
-    for part in file_path.replace("\\", "/").split("/"):
-        path_parts.add(part.lower())
-        path_parts.update(split_identifier(part))
+    path_parts = _path_parts(file_path)
+
+    # Terms are lower case. fuzzy_match() only scores a needle that occurs in the name, which the
+    # checks below have already ruled out where it would be called, so it is not: it was ~75% of
+    # the time a search took (and searches hold the interpreter lock everyone shares).
 
     # Score direct query term matches
     for term in query_terms:
@@ -198,13 +220,7 @@ def calculate_relevance_score(item: Dict, query_terms: Set[str], expanded_terms:
         # Term matches a word in the name
         elif term in name_words:
             score += 12.0
-        # Fuzzy match on name
-        else:
-            fuzzy = fuzzy_match(term, name_lower)
-            if fuzzy > 0:
-                score += fuzzy * 10.0
 
-        # File path matches
         if term in file_path:
             score += 5.0
         elif term in path_parts:
@@ -216,10 +232,6 @@ def calculate_relevance_score(item: Dict, query_terms: Set[str], expanded_terms:
             score += 4.0
         elif term in file_path or term in path_parts:
             score += 2.0
-        else:
-            fuzzy = fuzzy_match(term, name_lower)
-            if fuzzy > 0.5:
-                score += fuzzy * 3.0
 
     # Boost by type relevance
     type_boost = {

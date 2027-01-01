@@ -6,7 +6,8 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from app.core import config
 from app.core.cors import origin_allowed
-from app.core.rate_limit import check as rate_check, client_key, too_many_message
+from app.core.rate_limit import client_key, reserve as reserve_rate, too_many_message
+from app.services.analysis_queue import BUSY_RETRY_SECONDS, analysis_queue, busy_message
 from app.services.streaming_pipeline import StreamingPipeline, HEARTBEAT, format_sse
 from app.services.session_store import sessions
 from app.services.github_url import normalize_github_url
@@ -44,8 +45,9 @@ _HANDOVER_WAIT_SECONDS = 2.0
 async def _make_room_for(client: str) -> bool:
     """
     Enforce MAX_ANALYSES_PER_CLIENT. A client starting a new analysis has abandoned its
-    previous ones once nobody watches them, so those are cancelled to make room; analyses
-    still being watched (e.g. in another tab) are never cancelled, and the request is refused.
+    previous ones once nobody watches them, so those make room: cancelled, or, when other
+    people's sessions show that run, left running for them. Analyses still being watched
+    (e.g. in another tab) are never cancelled, and the request is refused.
     """
     limit = config.MAX_ANALYSES_PER_CLIENT
     if limit <= 0:
@@ -58,8 +60,8 @@ async def _make_room_for(client: str) -> bool:
         unwatched = [p for p in running if not p.clients]
         if unwatched:
             for p in unwatched[:len(running) - limit + 1]:
-                print(f"[{p.repo_id}] cancelled: client {client} started a new analysis")
-                p.cancel()
+                print(f"[{p.repo_id}] left: client {client} started a new analysis")
+                p.leave()
             continue
         if asyncio.get_running_loop().time() >= deadline:
             return False
@@ -94,17 +96,19 @@ class _Refused(Exception):
 
 
 async def _start_new(request: Request, repo: str, session_id: str,
-                     github_token: Optional[str] = None) -> StreamingPipeline:
+                     github_token: Optional[str] = None,
+                     reject_when_queue_full: bool = False) -> StreamingPipeline:
     """Start a new analysis, or raise _Refused."""
-    # Capacity checks (per client, then global) come before the rate limit, so a
-    # "busy" rejection doesn't use up the client's quota.
+    # Per-client capacity comes before the rate limit; a late queue refusal refunds its hit.
     client = client_key(request)
     if not await _make_room_for(client):
         raise _Refused("You already have an analysis running. Wait for it to finish, "
                        "or close it, before starting another.", PER_CLIENT_RETRY_SECONDS)
-    if sessions.active_count() >= config.MAX_CONCURRENT_ANALYSES:
-        raise _Refused("The server is busy analyzing other repositories. Please try again in a minute.", 30)
-    retry_after = rate_check("analyze", request)
+    # Anonymous GETs must reach the pipeline: it can replay a cache hit or follow an in-flight
+    # run without taking a slot. Token analyses always need a fresh run, so POST checks here.
+    if reject_when_queue_full and analysis_queue.full():
+        raise _Refused(busy_message(), BUSY_RETRY_SECONDS)
+    retry_after, rate_stamp = reserve_rate("analyze", request)
     if retry_after is not None:
         raise _Refused(too_many_message("analyze", retry_after), retry_after)
 
@@ -113,6 +117,7 @@ async def _start_new(request: Request, repo: str, session_id: str,
     else:
         pipeline = StreamingPipeline(repo, session_id)
     pipeline.client_key = client
+    pipeline.rate_stamp = rate_stamp
     sessions.add(session_id, pipeline)
     pipeline.start()
     print(f"Started new session: {session_id}" + (" (with a GitHub token)" if github_token else ""))
@@ -154,7 +159,8 @@ async def analyze_start(request: Request):
 
     session_id = str(uuid.uuid4())   # chosen by the server: unguessable by construction
     try:
-        pipeline = await _start_new(request, repo, session_id, github_token=token)
+        pipeline = await _start_new(request, repo, session_id, github_token=token,
+                                    reject_when_queue_full=True)
     except _Refused as r:
         return JSONResponse({"detail": r.message, "rate_limited": True, "retry_after": r.retry_after},
                             status_code=429, headers={"Retry-After": str(r.retry_after)})
@@ -225,7 +231,7 @@ async def analyze_stream(request: Request, repo: str = "", session_id: str = Non
 
 
 @router.get("/analyze/{session_id}/status")
-def analyze_status(session_id: str):
+async def analyze_status(session_id: str):
     pipeline = sessions.get(session_id)
     if not pipeline:
         raise HTTPException(status_code=404, detail="Session not found or expired")

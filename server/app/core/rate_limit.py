@@ -10,7 +10,7 @@ import math
 import re
 import threading
 import time
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
@@ -65,8 +65,14 @@ class RateLimiter:
 
     def hit(self, rule: str, key: str, limits: List[Limit]) -> Optional[float]:
         """Record a request. Returns None if allowed, else seconds until it would be allowed."""
+        retry_after, _ = self.reserve(rule, key, limits)
+        return retry_after
+
+    def reserve(self, rule: str, key: str, limits: List[Limit]
+                ) -> Tuple[Optional[float], Optional[float]]:
+        """Record an allowed request and return its timestamp for an exact refund."""
         if not limits:
-            return None
+            return None, None
         now = self._clock()
         longest = max(l.seconds for l in limits)
         with self._lock:
@@ -86,9 +92,23 @@ class RateLimiter:
                     oldest_blocking = hits[start + in_window - limit.count]
                     retry_after = max(retry_after, oldest_blocking + limit.seconds - now)
             if retry_after > 0:
-                return retry_after
+                return retry_after, None
             hits.append(now)
-            return None
+            return None, now
+
+    def refund(self, rule: str, key: str, stamp: Optional[float]) -> None:
+        """Remove one exact recorded hit, if it is still in the sliding window."""
+        if stamp is None:
+            return
+        with self._lock:
+            hits = self._hits.get((rule, key))
+            if not hits:
+                return
+            index = bisect_left(hits, stamp)
+            if index < len(hits) and hits[index] == stamp:
+                hits.pop(index)
+            if not hits:
+                self._hits.pop((rule, key), None)
 
     def reset(self) -> None:
         with self._lock:
@@ -141,6 +161,20 @@ def check(rule: str, request: Request) -> Optional[int]:
         return None
     retry = limiter.hit(rule, client_key(request), RULES.get(rule, []))
     return None if retry is None else max(1, math.ceil(retry))
+
+
+def reserve(rule: str, request: Request) -> Tuple[Optional[int], Optional[float]]:
+    if not config.RATE_LIMIT_ENABLED:
+        return None, None
+    retry, stamp = limiter.reserve(rule, client_key(request), RULES.get(rule, []))
+    if retry is None:
+        return None, stamp
+    return max(1, math.ceil(retry)), None
+
+
+def refund(rule: str, key: str, stamp: Optional[float]) -> None:
+    if config.RATE_LIMIT_ENABLED:
+        limiter.refund(rule, key, stamp)
 
 
 def too_many_message(rule: str, retry_after: int) -> str:

@@ -39,7 +39,7 @@ There is no free tool that provides automated, architecture-level understanding 
 
 ### Core Analysis & Pipeline
 - **Streaming Analysis Pipeline** — Real-time progress updates via Server-Sent Events (SSE) in 4 stages (Meta, Scan, Deep Analysis, AI Reporting)
-- **Concurrent Processing Engine** — Multi-threaded static analysis (8 workers) for high-speed scanning
+- **Concurrent Processing Engine** — Multi-threaded static analysis on a thread pool shared by all analyses (`ANALYSIS_WORKERS`)
 - Single GitHub repository analysis via URL input (private repositories with the user's own GitHub access token)
 - **Multi-language parsing**:
   - First-class (tree-sitter): Python, JavaScript/TypeScript, Java, Rust, C/C++. Exact functions, classes, imports and call sites.

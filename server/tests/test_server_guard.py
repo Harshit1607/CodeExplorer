@@ -254,6 +254,9 @@ class _FakePipeline:
     def cancel(self):
         self.cancelled = True
 
+    def leave(self):
+        self.cancel()
+
     def touch(self):
         pass
 
@@ -467,7 +470,36 @@ def test_live_session_needs_no_analysis_data(monkeypatch):
     assert client.post("/api/chat", json={"question": "q", "session_id": p.repo_id}).status_code == 200
     assert seen["pipeline"] is p and seen["analysis_data"] is None
     assert client.post("/api/search", json={"query": "q", "session_id": p.repo_id}).status_code == 200
-    assert seen["files"] is p.analyzer.files
+    assert seen["files"] == p.analyzer.files and seen["files"] is not p.analyzer.files
+
+
+def test_search_snapshots_files_before_the_worker_iterates(monkeypatch):
+    p = _blocking_pipeline()
+    p.analyzer.files.update({"app.py": {}, "lib.py": {}})
+    sessions.add(p.repo_id, p)
+
+    def mutate_during_iteration(_query, files, _index, limit, mode):
+        for _path in files:
+            p.analyzer.files["new.py"] = {}
+        return {"query": "q", "total_results": 0, "results": [], "grouped": {}, "mode": "hybrid"}
+
+    monkeypatch.setattr(search_api, "hybrid_search", mutate_during_iteration)
+    response = TestClient(app).post("/api/search", json={"query": "q", "session_id": p.repo_id})
+    assert response.status_code == 200
+
+
+def test_chat_context_snapshots_files_before_building_overview(monkeypatch):
+    p = _blocking_pipeline()
+    p.analyzer.files.update({"app.py": {}, "lib.py": {}})
+
+    def mutate_during_overview(info):
+        for _path in info["files"]:
+            p.analyzer.files["new.py"] = {}
+        return ""
+
+    monkeypatch.setattr(chat_service, "build_overview", mutate_during_overview)
+    context, sources, mode = chat_service.build_chat_context("q", None, None, pipeline=p)
+    assert (context, sources, mode) == ("", [], "files")
 
 
 def test_expired_session_without_analysis_data_asks_for_a_resend():
