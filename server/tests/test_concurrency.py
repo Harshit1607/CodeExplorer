@@ -6,6 +6,7 @@ answered at once with a clear message instead of a minute-long wait per question
 """
 import asyncio
 import json
+import re
 import subprocess
 import sys
 import threading
@@ -22,7 +23,7 @@ from app.main import app
 from app.services import ai_analyzer, chat_service, streaming_pipeline
 from app.services.analysis_queue import AnalysisQueue, analysis_queue
 from app.services.llm import client_kwargs, llm_cooldown, map_llm_error
-from app.services.semantic_search import fuzzy_match, keyword_search
+from app.services.semantic_search import expand_query, keyword_search
 from app.services.session_store import SessionStore, sessions
 from app.services.streaming_pipeline import PipelineError, StreamingPipeline
 
@@ -714,53 +715,142 @@ def test_session_store_is_safe_to_use_from_several_threads():
 
 
 # --------------------------------------------------------------------------- search cost
-def test_keyword_ranking_follows_the_documented_precedence():
-    # Exact name outranks a containing name, which outranks a name with the term as a word;
-    # name matches also outrank path-only matches. The shuffled input rejects stable-input
-    # ordering, substring-first ranking, and path-first ranking.
+def _reference_split_identifier(name):
+    name = name.replace("-", "_")
+    parts = name.split("_")
+    words = []
+    for part in parts:
+        split = re.sub(r"([a-z])([A-Z])", r"\1 \2", part)
+        split = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", split)
+        words.extend(split.lower().split())
+    return [word for word in words if len(word) > 1]
+
+
+def _reference_fuzzy_match(needle, haystack):
+    needle = needle.lower()
+    haystack = haystack.lower()
+    if needle == haystack:
+        return 1.0
+    if needle in haystack:
+        return 0.8 * (len(needle) / len(haystack))
+    pattern = r"\b" + re.escape(needle)
+    if re.search(pattern, haystack):
+        return 0.7
+    if haystack.startswith(needle):
+        return 0.6
+    if haystack.endswith(needle):
+        return 0.5
+    return 0.0
+
+
+# This is the pre-branch scorer kept as the oracle for "ranking unchanged".
+def _reference_relevance_score(item, query_terms, expanded_terms):
+    score = 0.0
+    name = item.get("name", "")
+    name_lower = name.lower()
+    file_path = item.get("file_path", "").lower()
+    item_type = item.get("type", "")
+    name_words = set(_reference_split_identifier(name))
+    name_words.add(name_lower)
+    path_parts = set()
+    for part in file_path.replace("\\", "/").split("/"):
+        path_parts.add(part.lower())
+        path_parts.update(_reference_split_identifier(part))
+
+    for term in query_terms:
+        if term == name_lower:
+            score += 25.0
+        elif term in name_lower:
+            score += 15.0
+        elif term in name_words:
+            score += 12.0
+        else:
+            fuzzy = _reference_fuzzy_match(term, name_lower)
+            if fuzzy > 0:
+                score += fuzzy * 10.0
+
+        if term in file_path:
+            score += 5.0
+        elif term in path_parts:
+            score += 3.0
+
+    for term in expanded_terms - query_terms:
+        if term in name_lower or term in name_words:
+            score += 4.0
+        elif term in file_path or term in path_parts:
+            score += 2.0
+        else:
+            fuzzy = _reference_fuzzy_match(term, name_lower)
+            if fuzzy > 0.5:
+                score += fuzzy * 3.0
+
+    score *= {"function": 1.5, "class": 1.4, "file": 1.2, "import": 0.6}.get(item_type, 1.0)
+    matching_terms = sum(
+        1 for term in query_terms
+        if term in name_lower or term in name_words or term in file_path
+    )
+    if matching_terms > 1:
+        score *= 1 + 0.2 * matching_terms
+    return score
+
+
+def _reference_keyword_items(files):
+    items = []
+    for file_path, info in files.items():
+        path = file_path.replace("\\", "/")
+        file_name = path.split("/")[-1]
+        directory = "/".join(path.split("/")[:-1])
+        items.append({"type": "file", "name": file_name, "file_path": path,
+                      "context": directory or "root"})
+        for function in info.get("functions", []):
+            items.append({"type": "function", "name": function, "file_path": path,
+                          "context": f"function in {file_name}"})
+        for cls in info.get("classes", []):
+            items.append({"type": "class", "name": cls, "file_path": path,
+                          "context": f"class in {file_name}"})
+        for imported in info.get("imports", []):
+            items.append({"type": "import", "name": imported, "file_path": path,
+                          "context": f"imported in {file_name}"})
+    return items
+
+
+def _reference_keyword_search(query, files, limit):
+    query_terms = set(re.findall(r"\w+", query.lower()))
+    for term in list(query_terms):
+        query_terms.update(_reference_split_identifier(term))
+    expanded_terms = expand_query(query)
+    scored = []
+    for item in _reference_keyword_items(files):
+        score = _reference_relevance_score(item, query_terms, expanded_terms)
+        if score > 0:
+            scored.append({**item, "score": round(score, 1)})
+    scored.sort(key=lambda item: item["score"], reverse=True)
+    return scored[:limit]
+
+
+def test_keyword_ranking_matches_the_pre_branch_scorer():
     files = {
-        "src/quasar/module.py": {"functions": ["unrelated"]},
-        "src/symbols.py": {"functions": ["quasar_word", "quasarhandler", "quasar"]},
+        "src/auth/login_handler.py": {
+            "functions": ["loginUser", "authenticate_request", "logn"],
+            "classes": ["LoginController"],
+            "imports": ["authlib"],
+        },
+        "src/data/user_profile.py": {
+            "functions": ["loadUserProfile", "user_profile_loader"],
+            "classes": ["ProfileStore"],
+            "imports": ["database"],
+        },
+        "docs/authentication-guide.md": {
+            "functions": ["loginGuide"],
+            "classes": ["AuthExamples"],
+            "imports": ["auth_docs"],
+        },
+        "src/misc.py": {
+            "functions": ["unrelated", "request_handler"],
+            "classes": ["RequestCache"],
+            "imports": ["http_client"],
+        },
     }
-    results = keyword_search("quasar", files, 10)
-    positions = {result["name"]: i for i, result in enumerate(results)}
-    assert positions["quasar"] < positions["quasarhandler"]
-    assert positions["quasar"] < positions["quasar_word"]
-    assert positions["quasarhandler"] < positions["unrelated"]
-    assert positions["quasar_word"] < positions["unrelated"]
-
-    # A word-plus-path match outranks a substring-only name match, as the public scorer's
-    # name and path bonuses require.
-    foo_files = {
-        "src/other/handlers.py": {"functions": ["foobar"]},
-        "src/foo/handlers.py": {"functions": ["foo_bar"]},
-    }
-    assert [r["name"] for r in keyword_search("foo", foo_files, 2)] == ["foo_bar", "foobar"]
-
-    login_files = {
-        "utils/handlers.py": {"functions": ["login"]},
-        "auth/login/handlers.py": {"functions": ["login"]},
-    }
-    assert [r["file_path"] for r in keyword_search("login", login_files, 2)] == [
-        "auth/login/handlers.py", "utils/handlers.py"
-    ]
-
-    # The public search boundary must apply function > class > file > import for equal
-    # matches, rejecting a scorer without the type boost or with a different type order.
-    typed = {
-        "src/imports.py": {"imports": ["nebula"]},
-        "src/nebula.py": {},
-        "src/classes.py": {"classes": ["nebula"]},
-        "src/functions.py": {"functions": ["nebula"]},
-    }
-    ranked_types = [r["type"] for r in keyword_search("nebula", typed, 10)
-                    if r["name"] in {"nebula", "nebula.py"}]
-    assert ranked_types == ["function", "class", "file", "import"]
-
-    # A name matching both query terms outranks one matching only one, rejecting single-term
-    # accumulation that ignores the multi-term bonus.
-    multi = {"src/items.py": {"functions": ["alpha", "alpha_beta"]}}
-    assert [r["name"] for r in keyword_search("alpha beta", multi, 2)] == ["alpha_beta", "alpha"]
-
-    # The removed optimization must not change the public fuzzy matcher for a missing term.
-    assert fuzzy_match("missing", "present symbol") == 0.0
+    for query, limit in (("login", 30), ("user profile", 5), ("auth handler", 7),
+                         ("loadUserProfile", 4), ("profile_loader", 6), ("database", 3)):
+        assert keyword_search(query, files, limit) == _reference_keyword_search(query, files, limit)
